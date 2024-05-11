@@ -172,6 +172,20 @@ enum weston_transfer_function {
 	WESTON_TF_POWER,
 };
 
+enum weston_color_coefficients {
+	WESTON_COLOR_COEFFICIENTS_INVALID = 0,
+	WESTON_COLOR_COEFFICIENTS_IDENTITY,
+	WESTON_COLOR_COEFFICIENTS_BT601,
+	WESTON_COLOR_COEFFICIENTS_BT709,
+	WESTON_COLOR_COEFFICIENTS_BT2020,
+};
+
+enum weston_color_range {
+	WESTON_COLOR_RANGE_INVALID = 0,
+	WESTON_COLOR_RANGE_FULL,
+	WESTON_COLOR_RANGE_LIMITED,
+};
+
 /** Error codes that the color profile parameters functions may return. */
 enum weston_color_profile_param_builder_error {
 	WESTON_COLOR_PROFILE_PARAM_BUILDER_ERROR_INVALID_TF = 0,

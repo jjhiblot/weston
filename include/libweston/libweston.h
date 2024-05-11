@@ -834,6 +834,13 @@ struct weston_tablet {
 	const char *path;
 };
 
+struct weston_color_representation {
+	uint32_t alpha_mode;
+	enum weston_color_coefficients coefficients;
+	enum weston_color_range range;
+	uint32_t chroma_location;
+};
+
 struct weston_coord_global
 weston_pointer_motion_to_abs(struct weston_pointer *pointer,
 			     struct weston_pointer_motion_event *event);
@@ -1708,6 +1715,8 @@ struct weston_surface_state {
 	 * color_management_surface_v1_interface.unset_image_description */
 	struct weston_color_profile *color_profile;
 	const struct weston_render_intent_info *render_intent;
+
+	struct weston_color_representation color_representation;
 };
 
 struct weston_surface_activation_data {
@@ -1865,6 +1874,9 @@ struct weston_surface {
 	 * this list. */
         struct wl_list cm_surface_feedback_resource_list;
         struct wl_resource *cm_surface;
+
+	struct wl_resource *color_representation_resource;
+	struct weston_color_representation color_representation;
 
 	uint64_t damage_track_id;
 	uint64_t flow_id;
