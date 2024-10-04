@@ -56,7 +56,9 @@
 #include "shared/helpers.h"
 #include "shared/timespec-util.h"
 #include "shared/string-helpers.h"
+#include "shared/weston-assert.h"
 #include "shared/weston-drm-fourcc.h"
+#include "shared/xalloc.h"
 #include "output-capture.h"
 #include "weston-trace.h"
 #include "pixman-renderer.h"
@@ -1728,8 +1730,10 @@ drm_output_pick_format_pixman(struct drm_output *output)
 	struct drm_device *device = output->device;
 	struct drm_backend *b = device->backend;
 
-	/* Any other value of eotf_mode requires color-management, which is not
-	 * supported by Pixman renderer. */
+	/* Any other value of eotf_mode requires color management, which is also
+	 * necessary to have from_blend_to_output_by_backend set. Color
+	 * management is unsupported by Pixman renderer. */
+	assert(!output->base.from_blend_to_output_by_backend);
 	assert(output->base.eotf_mode == WESTON_EOTF_MODE_SDR);
 
 	if (!b->format->pixman_format) {
@@ -2043,6 +2047,156 @@ drm_output_init_legacy_gamma_size(struct drm_output *output)
 	return 0;
 }
 
+static void
+drm_crtc_color_transform_destroy(struct drm_crtc_color_transform *xform)
+{
+	wl_list_remove(&xform->destroy_listener.link);
+	wl_list_remove(&xform->link);
+	drmModeDestroyPropertyBlob(xform->crtc->device->drm.fd, xform->blob_id);
+	free(xform);
+}
+
+static void
+drm_crtc_color_transform_destroy_handler(struct wl_listener *l, void *data)
+{
+	struct drm_crtc_color_transform *xform;
+
+	xform = wl_container_of(l, xform, destroy_listener);
+	assert(xform->xform == data);
+
+	drm_crtc_color_transform_destroy(xform);
+}
+
+static float *
+lut_3x1d_from_blend_to_output(struct weston_compositor *compositor,
+			      struct weston_color_transform *xform,
+			      uint32_t len_lut, char **err_msg)
+{
+	/**
+	 * We expect steps to be valid for blend-to-output, as LittleCMS is
+	 * always able to optimize such xform. If that's invalid, we'd need to
+	 * use to_shaper_plus_3dlut() to offload the xform, but the DRM API
+	 * currently only supports us programming a LUT after blending.
+	 */
+	if (!xform->steps_valid) {
+		str_printf(err_msg, "xform color steps are invalid");
+		return NULL;
+	}
+
+	/**
+	 * We expect blend-to-output to be composed of pre-curve only. We could
+	 * handle a post-curve as well (merging the pre-curve and post-curve),
+	 * but that's not necessary.
+	 */
+	if (xform->post_curve.type != WESTON_COLOR_CURVE_TYPE_IDENTITY ||
+	    xform->mapping.type != WESTON_COLOR_MAPPING_TYPE_IDENTITY) {
+		str_printf(err_msg, "xform unexpectedly has more steps than pre-curve");
+		return NULL;
+	}
+
+	/**
+	 * No need to craft LUT 3x1D from identity. But there shouldn't be a
+	 * blend-to-output xform like this in first place.
+	 */
+	weston_assert_uint32_neq(compositor, xform->pre_curve.type,
+					     WESTON_COLOR_CURVE_TYPE_IDENTITY);
+
+	return weston_color_curve_to_3x1D_LUT(compositor, xform,
+					      WESTON_COLOR_CURVE_STEP_PRE,
+					      WESTON_COLOR_PRECISION_CARELESS,
+					      len_lut, err_msg);
+}
+
+static int
+drm_output_pick_color_xform(struct drm_output *output)
+{
+	struct weston_compositor *compositor = output->base.compositor;
+	struct drm_device *device = output->device;
+	struct drm_backend *b = device->backend;
+	struct drm_crtc_color_transform *drm_xform;
+	struct weston_color_transform *xform;
+	struct drm_color_lut *lut;
+	uint64_t lut_size;
+	uint32_t gamma_lut_blob_id;
+	float *cm_lut;
+	char *err_msg;
+	unsigned int i;
+	int ret;
+
+	assert(output->crtc);
+	assert(output->device);
+
+	/**
+	 * We use the blend-to-output color xform only when we are offloading
+	 * this transformation to KMS. That only happens when cfg option
+	 * offload-blend-to-output is true (which can only be enabled when
+	 * color-management is on).
+	 */
+	if (!b->offload_blend_to_output)
+		return 0;
+
+	xform = output->base.color_outcome->from_blend_to_output;
+
+	/**
+	 * First let's check if the xform has already been cached. If that's the
+	 * case, we make use of it.
+	 */
+	wl_list_for_each(drm_xform, &output->crtc->cached_color_xform_list, link) {
+		if (drm_xform->xform == xform) {
+			output->blend_to_output_xform = drm_xform;
+			output->base.from_blend_to_output_by_backend = true;
+			return 0;
+		}
+	}
+
+	lut_size = output->crtc->lut_size;
+	if (lut_size == 0)
+		return 0;
+
+	cm_lut = lut_3x1d_from_blend_to_output(compositor, xform, lut_size,
+					       &err_msg);
+	if (!cm_lut) {
+		drm_debug(b, "[output] failed to create 3x1D LUT for blend-to-output: %s\n",
+			     err_msg);
+		free(err_msg);
+		return -1;
+	}
+
+	lut = xzalloc(lut_size * sizeof(*lut));
+
+	for (i = 0; i < lut_size; i++) {
+		lut[i].red   = cm_lut[i] * 0xffff;
+		lut[i].green = cm_lut[i + lut_size] * 0xffff;
+		lut[i].blue  = cm_lut[i + 2 * lut_size] * 0xffff;
+	}
+
+	free(cm_lut);
+
+	ret = drmModeCreatePropertyBlob(device->drm.fd, lut, lut_size * sizeof(*lut),
+					&gamma_lut_blob_id);
+
+	free(lut);
+
+	if (ret < 0) {
+		drm_debug(b, "[output] failed to create blob for gamma LUT\n");
+		return -1;
+	}
+
+	/* Cache the xform. */
+	drm_xform = xzalloc(sizeof(*drm_xform));
+	drm_xform->blob_id = gamma_lut_blob_id;
+	drm_xform->crtc = output->crtc;
+	drm_xform->xform = xform;
+	wl_list_insert(&output->crtc->cached_color_xform_list, &drm_xform->link);
+	drm_xform->destroy_listener.notify = drm_crtc_color_transform_destroy_handler;
+	wl_signal_add(&drm_xform->xform->destroy_signal, &drm_xform->destroy_listener);
+
+	output->blend_to_output_xform = drm_xform;
+	output->base.from_blend_to_output_by_backend = true;
+
+	return 0;
+}
+
 enum writeback_screenshot_state
 drm_output_get_writeback_state(struct drm_output *output)
 {
@@ -2184,12 +2338,17 @@ drm_crtc_create(struct drm_device *device, uint32_t crtc_id, uint32_t pipe)
 	if (!crtc)
 		goto ret;
 
+	wl_list_init(&crtc->cached_color_xform_list);
+
 	drm_property_info_populate(device, crtc_props, crtc->props_crtc,
 				   WDRM_CRTC__COUNT, props);
 	crtc->device = device;
 	crtc->crtc_id = crtc_id;
 	crtc->pipe = pipe;
-	crtc->output = NULL;
+
+	crtc->lut_size =
+		drm_property_get_value(&crtc->props_crtc[WDRM_CRTC_GAMMA_LUT_SIZE],
+				       props, 0);
 
 	/* Add it to the last position of the DRM-backend CRTC list */
 	wl_list_insert(device->crtc_list.prev, &crtc->link);
@@ -2205,10 +2364,16 @@ ret:
 static void
 drm_crtc_destroy(struct drm_crtc *crtc)
 {
+	struct drm_crtc_color_transform *xform, *tmp;
+
 	assert(!crtc->output);
 
 	wl_list_remove(&crtc->link);
 	drm_property_info_free(crtc->props_crtc, WDRM_CRTC__COUNT);
+
+	wl_list_for_each_safe(xform, tmp, &crtc->cached_color_xform_list, link)
+		drm_crtc_color_transform_destroy(xform);
+
 	free(crtc);
 }
 
@@ -2482,6 +2647,9 @@ drm_output_enable(struct weston_output *base)
 	if (drm_output_init_legacy_gamma_size(output) < 0)
 		goto err_planes;
 
+	if (drm_output_pick_color_xform(output) < 0)
+		goto err_planes;
+
 	if (b->pageflip_timeout)
 		drm_output_pageflip_timer_create(output);
 
@@ -2544,6 +2712,9 @@ drm_output_deinit(struct weston_output *base)
 
 	drm_output_deinit_planes(output);
 	drm_output_detach_crtc(output);
+
+	output->blend_to_output_xform = NULL;
+	output->base.from_blend_to_output_by_backend = false;
 
 	if (output->hdr_output_metadata_blob_id) {
 		drmModeDestroyPropertyBlob(device->drm.fd,
@@ -4175,6 +4346,7 @@ drm_backend_create(struct weston_compositor *compositor,
 	b->compositor = compositor;
 	b->pageflip_timeout = config->pageflip_timeout;
 	b->use_pixman_shadow = config->use_pixman_shadow;
+	b->offload_blend_to_output = config->offload_blend_to_output;
 	b->has_underlay = false;
 
 	b->debug = weston_compositor_add_log_scope(compositor, "drm-backend",
