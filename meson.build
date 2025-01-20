@@ -162,7 +162,7 @@ endif
 
 dep_libdisplay_info = dependency(
 	'libdisplay-info',
-	version: ['>= 0.1.1', '< 0.3.0'],
+	version: ['>= 0.2.0', '< 0.3.0'],
 	fallback: ['display-info', 'di_dep'],
 	default_options: [
 		'werror=false',
@@ -170,9 +170,6 @@ dep_libdisplay_info = dependency(
 	required: true,
 	not_found_message: 'Required by DRM-backend.',
 )
-if dep_libdisplay_info.version().version_compare('>= 0.2.0')
-	config_h.set('HAVE_LIBDISPLAY_INFO_HIGH_LEVEL_COLORIMETRY', '1')
-endif
 
 prog_python = import('python').find_installation('python3')
 files_xxd_py = files('tools/xxd.py')
