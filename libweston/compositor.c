@@ -83,6 +83,7 @@
 #include "libweston-internal.h"
 #include "color.h"
 #include "color-management.h"
+#include "color-representation.h"
 #include "id-number-allocator.h"
 #include "output-capture.h"
 #include "pixman-renderer.h"
@@ -5178,6 +5179,9 @@ surface_commit(struct wl_client *client, struct wl_resource *resource)
 		return;
 	}
 
+	if (!weston_surface_check_pending_color_representation_valid(surface))
+		return;
+
 	if (sub) {
 		status = weston_subsurface_commit(sub);
 	} else {
@@ -10124,6 +10128,9 @@ weston_compositor_backends_loaded(struct weston_compositor *compositor)
 		 */
 		return -1;
 	}
+
+	if (weston_compositor_enable_color_representation_protocol(compositor) < 0)
+		return -1;
 
 	return 0;
 }
