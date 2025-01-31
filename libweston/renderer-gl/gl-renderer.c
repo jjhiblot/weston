@@ -49,6 +49,7 @@
 #include "timeline.h"
 
 #include "color.h"
+#include "color-representation.h"
 #include "gl-renderer.h"
 #include "gl-renderer-internal.h"
 #include "vertex-clipping.h"
@@ -265,6 +266,8 @@ struct gl_buffer_state {
 	EGLImageKHR images[3];
 	int num_images;
 	enum gl_shader_texture_variant shader_variant;
+	enum weston_color_coefficients color_coefficients;
+	enum weston_color_range color_range;
 
 	struct gl_format_info texture_format[3];
 	struct gl_texture_parameters parameters[3];
@@ -1431,6 +1434,64 @@ gl_shader_config_set_input_textures(struct gl_shader_config *sconf,
 	sconf->input_num = gb->num_textures;
 }
 
+static enum gl_shader_color_coefficients
+weston_color_coefficients_to_shader(enum weston_color_coefficients coefficients)
+{
+	switch(coefficients) {
+	case WESTON_COLOR_COEFFICIENTS_INVALID:
+	case WESTON_COLOR_COEFFICIENTS_IDENTITY:
+		/* unused */
+		FALLTHROUGH;
+	case WESTON_COLOR_COEFFICIENTS_BT601:
+		return SHADER_COLOR_COEFFICIENTS_BT601;
+	case WESTON_COLOR_COEFFICIENTS_BT709:
+		return SHADER_COLOR_COEFFICIENTS_BT709;
+	case WESTON_COLOR_COEFFICIENTS_BT2020:
+		return SHADER_COLOR_COEFFICIENTS_BT2020;
+	}
+	assert(0);
+}
+
+static enum gl_shader_color_range
+weston_color_range_to_shader(enum weston_color_range range)
+{
+	switch(range) {
+	case WESTON_COLOR_RANGE_INVALID:
+		/* unused */
+		FALLTHROUGH;
+	case WESTON_COLOR_RANGE_FULL:
+		return SHADER_COLOR_RANGE_FULL;
+	case WESTON_COLOR_RANGE_LIMITED:
+		return SHADER_COLOR_RANGE_LIMITED;
+	}
+	assert(0);
+}
+
+static void
+gl_shader_config_set_color_representation(struct gl_shader_config *sconf,
+					  struct weston_color_representation *color_representation,
+					  struct weston_buffer *buffer)
+{
+	enum weston_color_coefficients color_coefficients;
+	enum weston_color_range color_range;
+
+	if (color_representation->coefficients == WESTON_COLOR_COEFFICIENTS_INVALID)
+		color_coefficients =
+			weston_get_default_color_coefficients_for_format(buffer->pixel_format->format);
+	else
+		color_coefficients = color_representation->coefficients;
+
+	if (color_representation->range == WESTON_COLOR_RANGE_INVALID)
+		color_range =
+			weston_get_default_color_range_for_format(buffer->pixel_format->format);
+	else
+		color_range = color_representation->range;
+
+	sconf->req.color_coefficients =
+		weston_color_coefficients_to_shader(color_coefficients);
+	sconf->req.color_range = weston_color_range_to_shader(color_range);
+}
+
 static bool
 gl_shader_config_init_for_paint_node(struct gl_shader_config *sconf,
 				     struct weston_paint_node *pnode)
@@ -1482,6 +1543,10 @@ gl_shader_config_init_for_paint_node(struct gl_shader_config *sconf,
 		weston_log("GL-renderer: failed to generate a color transformation.\n");
 		return false;
 	}
+
+	gl_shader_config_set_color_representation(sconf,
+						  &pnode->surface->color_representation,
+						  buffer);
 
 	return true;
 }
@@ -3479,6 +3544,8 @@ import_dmabuf(struct gl_renderer *gr,
 			break;
 		default:
 			gb->shader_variant = SHADER_VARIANT_EXTERNAL;
+			gb->color_coefficients = WESTON_COLOR_COEFFICIENTS_DEFAULT;
+			gb->color_range = WESTON_COLOR_RANGE_DEFAULT;
 		}
 
 		ensure_textures(gb, target, gb->num_images);
