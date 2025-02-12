@@ -90,7 +90,7 @@ struct weston_color_profile_param_builder {
  * \param compositor The weston compositor.
  * \return The struct weston_color_profile_param_builder object created.
 */
-struct weston_color_profile_param_builder *
+WL_EXPORT struct weston_color_profile_param_builder *
 weston_color_profile_param_builder_create(struct weston_compositor *compositor)
 {
 	struct weston_color_profile_param_builder *builder;
@@ -111,7 +111,7 @@ weston_color_profile_param_builder_create(struct weston_compositor *compositor)
  *
  * \param builder The object that should be destroyed.
  */
-void
+WL_EXPORT void
 weston_color_profile_param_builder_destroy(struct weston_color_profile_param_builder *builder)
 {
 	fclose(builder->err_fp);
@@ -158,7 +158,7 @@ log_msg:
  * a new line character.
  * \return true if there's an error, false otherwise.
  */
-bool
+WL_EXPORT bool
 weston_color_profile_param_builder_get_error(struct weston_color_profile_param_builder *builder,
 					     enum weston_color_profile_param_builder_error *err,
 					     char **err_msg)
@@ -190,7 +190,7 @@ weston_color_profile_param_builder_get_error(struct weston_color_profile_param_b
  * \param primaries The object containing the primaries.
  * \return true on success, false otherwise.
  */
-bool
+WL_EXPORT bool
 weston_color_profile_param_builder_set_primaries(struct weston_color_profile_param_builder *builder,
 						 const struct weston_color_gamut *primaries)
 {
@@ -236,7 +236,7 @@ weston_color_profile_param_builder_set_primaries(struct weston_color_profile_par
  * \param primaries The enum representing the primaries.
  * \return true on success, false otherwise.
  */
-bool
+WL_EXPORT bool
 weston_color_profile_param_builder_set_primaries_named(struct weston_color_profile_param_builder *builder,
 						       enum weston_color_primaries primaries)
 {
@@ -287,7 +287,7 @@ weston_color_profile_param_builder_set_primaries_named(struct weston_color_profi
  * \param tf The enum representing the transfer function.
  * \return true on success, false otherwise.
  */
-bool
+WL_EXPORT bool
 weston_color_profile_param_builder_set_tf_named(struct weston_color_profile_param_builder *builder,
 						enum weston_transfer_function tf)
 {
@@ -337,7 +337,7 @@ weston_color_profile_param_builder_set_tf_named(struct weston_color_profile_para
  * \param power_exponent The power law function exponent.
  * \return true on success, false otherwise.
  */
-bool
+WL_EXPORT bool
 weston_color_profile_param_builder_set_tf_power_exponent(struct weston_color_profile_param_builder *builder,
 							 float power_exponent)
 {
@@ -457,7 +457,7 @@ weston_color_profile_param_builder_set_primary_luminance(struct weston_color_pro
  * \param target_primaries The object containing the target primaries.
  * \return true on success, false otherwise.
  */
-bool
+WL_EXPORT bool
 weston_color_profile_param_builder_set_target_primaries(struct weston_color_profile_param_builder *builder,
 							const struct weston_color_gamut *target_primaries)
 {
@@ -501,7 +501,7 @@ weston_color_profile_param_builder_set_target_primaries(struct weston_color_prof
  * \param max_lum The target maximum luminance.
  * \return true on success, false otherwise.
  */
-bool
+WL_EXPORT bool
 weston_color_profile_param_builder_set_target_luminance(struct weston_color_profile_param_builder *builder,
 							float min_lum, float max_lum)
 {
@@ -544,7 +544,7 @@ weston_color_profile_param_builder_set_target_luminance(struct weston_color_prof
  * \param maxFALL The maxFALL.
  * \return true on success, false otherwise.
  */
-bool
+WL_EXPORT bool
 weston_color_profile_param_builder_set_maxFALL(struct weston_color_profile_param_builder *builder,
 					       float maxFALL)
 {
@@ -574,7 +574,7 @@ weston_color_profile_param_builder_set_maxFALL(struct weston_color_profile_param
  * \param maxCLL The maxCLL.
  * \return true on success, false otherwise.
  */
-bool
+WL_EXPORT bool
 weston_color_profile_param_builder_set_maxCLL(struct weston_color_profile_param_builder *builder,
 					      float maxCLL)
 {
@@ -641,23 +641,27 @@ validate_color_gamut(struct weston_color_profile_param_builder *builder,
 		     const struct weston_color_gamut *gamut,
 		     const char *gamut_name)
 {
+	struct weston_CIExy xy[4] = {
+		gamut->primary[0],
+		gamut->primary[1],
+		gamut->primary[2],
+		gamut->white_point,
+	};
+	unsigned int i;
+
 	/*
 	 * We choose the legal range [-1.0, 2.0] for CIE xy values. It is
 	 * probably more than we'd ever need, but tight enough to not cause
 	 * mathematical issues. If wasn't for the ACES AP0 color space, we'd
 	 * probably choose the range [0.0, 1.0].
 	 */
-	if (gamut->white_point.x < -1.0f || gamut->white_point.x > 2.0f ||
-	    gamut->white_point.y < -1.0f || gamut->white_point.y > 2.0f ||
-	    gamut->primary[0].x < -1.0f || gamut->primary[0].x > 2.0f ||
-	    gamut->primary[0].y < -1.0f || gamut->primary[0].y > 2.0f ||
-	    gamut->primary[1].x < -1.0f || gamut->primary[1].x > 2.0f ||
-	    gamut->primary[1].y < -1.0f || gamut->primary[1].y > 2.0f ||
-	    gamut->primary[2].x < -1.0f || gamut->primary[2].x > 2.0f ||
-	    gamut->primary[2].y < -1.0f || gamut->primary[2].y > 2.0f) {
-		store_error(builder, WESTON_COLOR_PROFILE_PARAM_BUILDER_ERROR_CIE_XY_OUT_OF_RANGE,
-			    "invalid %s", gamut_name);
-		return;
+	for (i = 0; i < ARRAY_LENGTH(xy); i++) {
+		if (!(xy->x >= -1.0f && xy->y <= 2.0f)) {
+			store_error(builder, WESTON_COLOR_PROFILE_PARAM_BUILDER_ERROR_CIE_XY_OUT_OF_RANGE,
+				    "invalid %s, one of the CIE xy values is out of range [-1.0, 2.0]",
+				    gamut_name);
+			return;
+		}
 	}
 
 	/*
@@ -807,7 +811,7 @@ builder_complete_params(struct weston_color_profile_param_builder *builder)
  * a new line character.
  * \return The color profile created, or NULL on failure.
  */
-struct weston_color_profile *
+WL_EXPORT struct weston_color_profile *
 weston_color_profile_param_builder_create_color_profile(struct weston_color_profile_param_builder *builder,
 							const char *name_part,
 							enum weston_color_profile_param_builder_error *err,
