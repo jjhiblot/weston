@@ -409,6 +409,7 @@ struct gl_renderer {
 	uint64_t egl_display_extensions;
 
 	/* EGL_EXT_device_query */
+	PFNEGLQUERYDEVICESEXTPROC query_devices;
 	PFNEGLQUERYDISPLAYATTRIBEXTPROC query_display_attrib;
 	PFNEGLQUERYDEVICESTRINGEXTPROC query_device_string;
 
