@@ -251,6 +251,12 @@ struct yuv_format_descriptor {
 	struct yuv_plane_descriptor plane[3];
 };
 
+struct gl_color_egl_image {
+	EGLImageKHR *image;
+	enum weston_color_coefficients coefficients;
+	enum weston_color_range range;
+};
+
 struct gl_buffer_state {
 	struct gl_renderer *gr;
 
@@ -266,6 +272,8 @@ struct gl_buffer_state {
 	EGLImageKHR images[3];
 	int num_images;
 	enum gl_shader_texture_variant shader_variant;
+
+	struct wl_array color_egl_images;
 	enum weston_color_coefficients color_coefficients;
 	enum weston_color_range color_range;
 
@@ -892,7 +900,9 @@ gl_renderer_create_renderbuffer(struct weston_output *output,
 }
 
 static EGLImageKHR
-import_simple_dmabuf(struct gl_renderer *, const struct dmabuf_attributes *);
+import_simple_dmabuf(struct gl_renderer *, const struct dmabuf_attributes *,
+		     enum weston_color_coefficients color_coefficients,
+		     enum weston_color_range color_range);
 
 static weston_renderbuffer_t
 gl_renderer_create_renderbuffer_dmabuf(struct weston_output *output,
@@ -906,7 +916,9 @@ gl_renderer_create_renderbuffer_dmabuf(struct weston_output *output,
 	EGLImageKHR image;
 	GLuint fb, rb;
 
-	image = import_simple_dmabuf(gr, attributes);
+	image = import_simple_dmabuf(gr, attributes,
+				     WESTON_COLOR_COEFFICIENTS_INVALID,
+				     WESTON_COLOR_RANGE_INVALID);
 	if (image == EGL_NO_IMAGE_KHR) {
 		weston_log("Failed to import dmabuf\n");
 		return NULL;
@@ -2866,12 +2878,17 @@ done:
 static void
 destroy_buffer_state(struct gl_buffer_state *gb)
 {
+	struct gl_color_egl_image *color_egl_image;
 	int i;
 
 	glDeleteTextures(gb->num_textures, gb->textures);
 
 	for (i = 0; i < gb->num_images; i++)
 		gb->gr->destroy_image(gb->gr->egl_display, gb->images[i]);
+
+	wl_array_for_each(color_egl_image, &gb->color_egl_images)
+		gb->gr->destroy_image(gb->gr->egl_display, color_egl_image->image);
+	wl_array_release(&gb->color_egl_images);
 
 	pixman_region32_fini(&gb->texture_damage);
 	wl_list_remove(&gb->destroy_listener.link);
@@ -3216,7 +3233,9 @@ gl_renderer_destroy_dmabuf(struct linux_dmabuf_buffer *dmabuf)
 
 static EGLImageKHR
 import_simple_dmabuf(struct gl_renderer *gr,
-                     const struct dmabuf_attributes *attributes)
+		     const struct dmabuf_attributes *attributes,
+		     enum weston_color_coefficients color_coefficients,
+		     enum weston_color_range color_range)
 {
 	EGLint attribs[53];
 	int atti = 0;
@@ -3307,11 +3326,42 @@ import_simple_dmabuf(struct gl_renderer *gr,
 		}
 	}
 
-	attribs[atti++] = EGL_YUV_COLOR_SPACE_HINT_EXT;
-	attribs[atti++] = EGL_ITU_REC709_EXT;
+	if (color_coefficients == WESTON_COLOR_COEFFICIENTS_INVALID)
+		color_coefficients =
+			weston_get_default_color_coefficients_for_format(attributes->format);
+	if (color_range == WESTON_COLOR_RANGE_INVALID)
+		color_range =
+			weston_get_default_color_range_for_format(attributes->format);
 
-	attribs[atti++] = EGL_SAMPLE_RANGE_HINT_EXT;
-	attribs[atti++] = EGL_YUV_NARROW_RANGE_EXT;
+	if (color_coefficients != WESTON_COLOR_COEFFICIENTS_IDENTITY) {
+		attribs[atti++] = EGL_YUV_COLOR_SPACE_HINT_EXT;
+		switch (color_coefficients) {
+		case WESTON_COLOR_COEFFICIENTS_BT601:
+			attribs[atti++] = EGL_ITU_REC601_EXT;
+			break;
+		case WESTON_COLOR_COEFFICIENTS_BT709:
+			attribs[atti++] = EGL_ITU_REC709_EXT;
+			break;
+		case WESTON_COLOR_COEFFICIENTS_BT2020:
+			attribs[atti++] = EGL_ITU_REC2020_EXT;
+			break;
+		case WESTON_COLOR_COEFFICIENTS_INVALID:
+		case WESTON_COLOR_COEFFICIENTS_IDENTITY:
+			assert(0);
+		}
+
+		attribs[atti++] = EGL_SAMPLE_RANGE_HINT_EXT;
+		switch (color_range) {
+		case WESTON_COLOR_RANGE_LIMITED:
+			attribs[atti++] = EGL_YUV_NARROW_RANGE_EXT;
+			break;
+		case WESTON_COLOR_RANGE_FULL:
+			attribs[atti++] = EGL_YUV_FULL_RANGE_EXT;
+			break;
+		case WESTON_COLOR_RANGE_INVALID:
+			assert(0);
+		}
+	}
 
 	attribs[atti++] = EGL_NONE;
 
@@ -3341,7 +3391,9 @@ import_dmabuf_single_plane(struct gl_renderer *gr,
 	plane.stride[0] = attributes->stride[descriptor->plane_index];
 	plane.modifier = attributes->modifier;
 
-	image = import_simple_dmabuf(gr, &plane);
+	image = import_simple_dmabuf(gr, &plane,
+				     WESTON_COLOR_COEFFICIENTS_INVALID,
+				     WESTON_COLOR_RANGE_INVALID);
 	if (image == EGL_NO_IMAGE_KHR) {
 		weston_log("Failed to import plane %d as %.4s\n",
 		           descriptor->plane_index,
@@ -3526,7 +3578,9 @@ import_dmabuf(struct gl_renderer *gr,
 	    info->color_model == COLOR_MODEL_YUV)
 		goto import_yuv;
 
-	egl_image = import_simple_dmabuf(gr, &dmabuf->attributes);
+	egl_image = import_simple_dmabuf(gr, &dmabuf->attributes,
+					 WESTON_COLOR_COEFFICIENTS_INVALID,
+					 WESTON_COLOR_RANGE_INVALID);
 	if (egl_image != EGL_NO_IMAGE_KHR) {
 		const GLint swizzles[] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 		GLenum target = choose_texture_target(gr, &dmabuf->attributes);
@@ -3544,8 +3598,11 @@ import_dmabuf(struct gl_renderer *gr,
 			break;
 		default:
 			gb->shader_variant = SHADER_VARIANT_EXTERNAL;
-			gb->color_coefficients = WESTON_COLOR_COEFFICIENTS_DEFAULT;
-			gb->color_range = WESTON_COLOR_RANGE_DEFAULT;
+			gb->color_coefficients =
+				weston_get_default_color_coefficients_for_format(dmabuf->attributes.format);
+			gb->color_range =
+				weston_get_default_color_range_for_format(dmabuf->attributes.format);
+			wl_array_init(&gb->color_egl_images);
 		}
 
 		ensure_textures(gb, target, gb->num_images);
@@ -3751,6 +3808,51 @@ gl_renderer_attach_buffer(struct weston_surface *surface,
 	gb = buffer->renderer_private;
 
 	gs->buffer = gb;
+
+	if (gb->shader_variant == SHADER_VARIANT_EXTERNAL &&
+	    (gb->color_coefficients != surface->color_representation.coefficients ||
+	     gb->color_range != surface->color_representation.range)) {
+		struct gl_color_egl_image *color_egl_image;
+
+		wl_array_for_each(color_egl_image, &gb->color_egl_images) {
+			if (color_egl_image->coefficients ==
+			    surface->color_representation.coefficients &&
+			    color_egl_image->range ==
+			    surface->color_representation.range)
+				break;
+
+			color_egl_image = NULL;
+		}
+		if (!color_egl_image) {
+			struct linux_dmabuf_buffer *dmabuf;
+
+			assert(buffer->dmabuf);
+			dmabuf = buffer->dmabuf;
+
+			color_egl_image = wl_array_add(&gb->color_egl_images,
+						       sizeof *color_egl_image);
+			assert(color_egl_image);
+			color_egl_image->coefficients =
+				surface->color_representation.coefficients;
+			color_egl_image->range =
+				surface->color_representation.range;
+			color_egl_image->image =
+				import_simple_dmabuf(gr,
+						     &dmabuf->attributes,
+						     surface->color_representation.coefficients,
+						     surface->color_representation.range);
+		}
+
+		glBindTexture(gb->parameters[0].target, gb->textures[0]);
+		if (gl_extensions_has(gr, EXTENSION_EXT_EGL_IMAGE_STORAGE))
+			gr->image_target_tex_storage(gb->parameters[0].target,
+						     color_egl_image->image,
+						     NULL);
+		else
+			gr->image_target_texture_2d(gb->parameters[0].target,
+						    color_egl_image->image);
+		return;
+	}
 
 	if (gb->specified)
 		return;
