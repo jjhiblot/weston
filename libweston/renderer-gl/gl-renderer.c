@@ -4808,6 +4808,7 @@ gl_renderer_display_create(struct weston_compositor *ec,
 	gr->base.buffer_init = gl_renderer_buffer_init;
 	gr->base.output_set_border = gl_renderer_output_set_border;
 	gr->base.type = WESTON_RENDERER_GL;
+	gr->base.feature_mask = WESTON_RENDERER_FEATURE_COLOR_REP;
 
 	if (gl_renderer_setup_egl_display(gr, options->egl_native_display) < 0)
 		goto fail;
