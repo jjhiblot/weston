@@ -108,18 +108,19 @@ enum egl_display_extension_flag {
 	EXTENSION_EXT_BUFFER_AGE                     = 1ull << 1,
 	EXTENSION_EXT_IMAGE_DMA_BUF_IMPORT           = 1ull << 2,
 	EXTENSION_EXT_IMAGE_DMA_BUF_IMPORT_MODIFIERS = 1ull << 3,
-	EXTENSION_EXT_SWAP_BUFFERS_WITH_DAMAGE       = 1ull << 4,
-	EXTENSION_IMG_CONTEXT_PRIORITY               = 1ull << 5,
-	EXTENSION_KHR_FENCE_SYNC                     = 1ull << 6,
-	EXTENSION_KHR_GET_ALL_PROC_ADDRESSES         = 1ull << 7,
-	EXTENSION_KHR_IMAGE_BASE                     = 1ull << 8,
-	EXTENSION_KHR_NO_CONFIG_CONTEXT              = 1ull << 9,
-	EXTENSION_KHR_PARTIAL_UPDATE                 = 1ull << 10,
-	EXTENSION_KHR_SURFACELESS_CONTEXT            = 1ull << 11,
-	EXTENSION_KHR_SWAP_BUFFERS_WITH_DAMAGE       = 1ull << 12,
-	EXTENSION_KHR_WAIT_SYNC                      = 1ull << 13,
-	EXTENSION_MESA_CONFIGLESS_CONTEXT            = 1ull << 14,
-	EXTENSION_WL_BIND_WAYLAND_DISPLAY            = 1ull << 15,
+	EXTENSION_EXT_PIXEL_FORMAT_FLOAT             = 1ull << 4,
+	EXTENSION_EXT_SWAP_BUFFERS_WITH_DAMAGE       = 1ull << 5,
+	EXTENSION_IMG_CONTEXT_PRIORITY               = 1ull << 6,
+	EXTENSION_KHR_FENCE_SYNC                     = 1ull << 7,
+	EXTENSION_KHR_GET_ALL_PROC_ADDRESSES         = 1ull << 8,
+	EXTENSION_KHR_IMAGE_BASE                     = 1ull << 9,
+	EXTENSION_KHR_NO_CONFIG_CONTEXT              = 1ull << 10,
+	EXTENSION_KHR_PARTIAL_UPDATE                 = 1ull << 11,
+	EXTENSION_KHR_SURFACELESS_CONTEXT            = 1ull << 12,
+	EXTENSION_KHR_SWAP_BUFFERS_WITH_DAMAGE       = 1ull << 13,
+	EXTENSION_KHR_WAIT_SYNC                      = 1ull << 14,
+	EXTENSION_MESA_CONFIGLESS_CONTEXT            = 1ull << 15,
+	EXTENSION_WL_BIND_WAYLAND_DISPLAY            = 1ull << 16,
 };
 
 /* Keep in sync with gl-renderer.c. */
@@ -402,7 +403,10 @@ struct gl_renderer {
 	EGLDeviceEXT egl_device;
 	const char *drm_device;
 
-	struct weston_drm_format_array supported_formats;
+	struct weston_drm_format_array supported_dmabuf_formats;
+
+	unsigned int supported_rendering_formats_count;
+	const struct pixel_format_info **supported_rendering_formats;
 
 	uint64_t egl_client_extensions;
 	uint64_t egl_device_extensions;
@@ -680,6 +684,14 @@ gl_renderer_log_extensions(struct gl_renderer *gr,
 
 void
 log_egl_config_info(EGLDisplay egldpy, EGLConfig eglconfig);
+
+const struct pixel_format_info **
+egl_set_supported_rendering_formats(EGLDisplay egldpy,
+				    unsigned int *formats_count);
+
+const struct pixel_format_info **
+gl_renderer_get_supported_rendering_formats(struct weston_compositor *ec,
+					    unsigned int *formats_count);
 
 EGLConfig
 gl_renderer_get_egl_config(struct gl_renderer *gr,

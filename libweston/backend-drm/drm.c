@@ -56,7 +56,9 @@
 #include "shared/helpers.h"
 #include "shared/timespec-util.h"
 #include "shared/string-helpers.h"
+#include "shared/weston-assert.h"
 #include "shared/weston-drm-fourcc.h"
+#include "shared/xalloc.h"
 #include "output-capture.h"
 #include "weston-trace.h"
 #include "pixman-renderer.h"
@@ -1254,6 +1256,10 @@ drm_plane_create(struct drm_device *device, const drmModePlane *kplane)
 
 	weston_drm_format_array_init(&plane->formats);
 
+	wl_list_init(&plane->cached_colorop_3x1d_lut_list);
+	wl_list_init(&plane->cached_colorop_3d_lut_list);
+	wl_list_init(&plane->cached_colorop_matrix_list);
+
 	props = drmModeObjectGetProperties(device->drm.fd, kplane->plane_id,
 					   DRM_MODE_OBJECT_PLANE);
 	if (!props) {
@@ -1297,6 +1303,8 @@ drm_plane_create(struct drm_device *device, const drmModePlane *kplane)
 		drmModeFreeObjectProperties(props);
 		goto err;
 	}
+
+	drm_plane_populate_color_pipelines(plane, props);
 
 	drmModeFreeObjectProperties(props);
 
@@ -1394,12 +1402,25 @@ static void
 drm_plane_destroy(struct drm_plane *plane)
 {
 	struct drm_device *device = plane->device;
+	struct drm_colorop_3x1d_lut *lut_3x1d, *tmp_lut_3x1d;
+	struct drm_colorop_3d_lut *lut_3d, *tmp_lut_3d;
+	struct drm_colorop_matrix *mat, *tmp_mat;
 
 	if (plane->type == WDRM_PLANE_TYPE_OVERLAY)
 		drmModeSetPlane(device->drm.fd, plane->plane_id,
 				0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 	drm_plane_state_free(plane->state_cur, true);
 	drm_property_info_free(plane->props, WDRM_PLANE__COUNT);
+	wl_list_for_each_safe(lut_3x1d, tmp_lut_3x1d,
+			      &plane->cached_colorop_3x1d_lut_list, link)
+		drm_colorop_3x1d_lut_destroy(lut_3x1d);
+	wl_list_for_each_safe(lut_3d, tmp_lut_3d,
+			      &plane->cached_colorop_3d_lut_list, link)
+		drm_colorop_3d_lut_destroy(lut_3d);
+	wl_list_for_each_safe(mat, tmp_mat,
+			      &plane->cached_colorop_matrix_list, link)
+		drm_colorop_matrix_destroy(mat);
+	drm_plane_release_color_pipelines(plane);
 	weston_plane_release(&plane->base);
 	weston_drm_format_array_fini(&plane->formats);
 	wl_list_remove(&plane->link);
@@ -1472,14 +1493,6 @@ create_sprites(struct drm_device *device)
 			drm_plane->subtype = PLANE_SUBTYPE_OVERLAY_ONLY;
 		}
 
-	}
-
-	if (b->has_underlay && !b->format->opaque_substitute) {
-		weston_log("WARNING: Unable to use hardware underlay "
-			   "planes as the output format is opaque. In "
-			    "order to make use of hardware overlay planes "
-			    "adjust the output format.\n");
-		b->has_underlay = false;
 	}
 
 	drmModeFreePlaneResources(kplane_res);
@@ -1730,6 +1743,34 @@ drm_rb_discarded_cb(weston_renderbuffer_t rb, void *data)
 	return false;
 }
 
+static bool
+drm_output_pick_format_pixman(struct drm_output *output)
+{
+	struct drm_device *device = output->device;
+	struct drm_backend *b = device->backend;
+
+	/* These are options that require a few specific formats. But they
+	 * require color-management, which is only supported by GL-renderer. */
+	assert(!output->base.from_blend_to_output_by_backend);
+	assert(output->base.eotf_mode == WESTON_EOTF_MODE_SDR);
+
+	if (b->has_underlay && (b->format->bits.a == 0)) {
+		weston_log("Disabling underlay planes: b->format %s does not have alpha channel,\n"
+			   "which is required to support underlay planes.\n",
+			   b->format->drm_format_name);
+		b->has_underlay = false;
+	}
+
+	if (!b->format->pixman_format) {
+		weston_log("Error, b->format %s unsupported by Pixman.\n",
+			   b->format->drm_format_name);
+		return false;
+	}
+
+	output->format = b->format;
+	return true;
+}
+
 static int
 drm_output_init_pixman(struct drm_output *output, struct drm_backend *b)
 {
@@ -1738,20 +1779,16 @@ drm_output_init_pixman(struct drm_output *output, struct drm_backend *b)
 	struct drm_device *device = output->device;
 	int w = output->base.current_mode->width;
 	int h = output->base.current_mode->height;
+	struct pixman_renderer_output_options options;
 	unsigned int i;
-	const struct pixman_renderer_output_options options = {
-		.use_shadow = b->use_pixman_shadow,
-		.fb_size = { .width = w, .height = h },
-		.format = output->format
-	};
 
-	assert(options.format);
-
-	if (!options.format->pixman_format) {
-		weston_log("Unsupported pixel format %s\n",
-			   options.format->drm_format_name);
+	if (!output->format && !drm_output_pick_format_pixman(output))
 		return -1;
-	}
+
+	options.format = output->format;
+	options.use_shadow = b->use_pixman_shadow;
+	options.fb_size.width = w;
+	options.fb_size.height = h;
 
 	if (pixman->output_create(&output->base, &options) < 0)
 		goto err;
@@ -2009,7 +2046,7 @@ drm_output_set_content_type(struct weston_output *base,
 }
 
 static int
-drm_output_init_gamma_size(struct drm_output *output)
+drm_output_init_legacy_gamma_size(struct drm_output *output)
 {
 	struct drm_device *device = output->device;
 	drmModeCrtc *crtc;
@@ -2020,9 +2057,185 @@ drm_output_init_gamma_size(struct drm_output *output)
 	if (!crtc)
 		return -1;
 
-	output->base.gamma_size = crtc->gamma_size;
+	output->legacy_gamma_size = crtc->gamma_size;
 
 	drmModeFreeCrtc(crtc);
+
+	return 0;
+}
+
+static void
+drm_crtc_color_transform_destroy(struct drm_crtc_color_transform *xform)
+{
+	wl_list_remove(&xform->destroy_listener.link);
+	wl_list_remove(&xform->link);
+	drmModeDestroyPropertyBlob(xform->crtc->device->drm.fd, xform->blob_id);
+	free(xform);
+}
+
+static void
+drm_crtc_color_transform_destroy_handler(struct wl_listener *l, void *data)
+{
+	struct drm_crtc_color_transform *xform;
+
+	xform = wl_container_of(l, xform, destroy_listener);
+	assert(xform->xform == data);
+
+	drm_crtc_color_transform_destroy(xform);
+}
+
+static void
+drm_output_release_color_xform(struct drm_output *output)
+{
+	struct weston_compositor *compositor = output->base.compositor;
+	struct drm_crtc_color_transform *xform = output->blend_to_output_xform;
+	struct weston_output *base;
+
+	if (!output->base.from_blend_to_output_by_backend)
+		return;
+
+	assert(xform);
+	output->blend_to_output_xform = NULL;
+	output->base.from_blend_to_output_by_backend = false;
+
+	/* If any other output is using the xform, do not destroy it. */
+	wl_list_for_each(base, &compositor->output_list, link) {
+		struct drm_output *ptr = to_drm_output(base);
+		if (ptr->blend_to_output_xform == xform)
+			return;
+	}
+
+	drm_crtc_color_transform_destroy(xform);
+}
+
+static float *
+lut_3x1d_from_blend_to_output(struct weston_compositor *compositor,
+			      struct weston_color_transform *xform,
+			      uint32_t len_lut, char **err_msg)
+{
+	/**
+	 * We expect steps to be valid for blend-to-output, as LittleCMS is
+	 * always able to such kind of xform. If that's invalid, we'd need to
+	 * use to_shaper_plus_3dlut() to offload the xform, but the DRM API
+	 * currently only supports us programming a LUT as post-blend.
+	 */
+	if (!xform->steps_valid) {
+		str_printf(err_msg, "xform color steps are invalid");
+		return NULL;
+	}
+
+	/**
+	 * We expect blend-to-output to be composed of pre-curve only. We could
+	 * handle a post-blend as well (merging the pre-blend and post-blend),
+	 * but that's not necessary.
+	 */
+	if (xform->post_curve.type != WESTON_COLOR_CURVE_TYPE_IDENTITY ||
+	    xform->mapping.type != WESTON_COLOR_MAPPING_TYPE_IDENTITY) {
+		str_printf(err_msg, "xform unexpectedly has more steps than pre-curve");
+		return NULL;
+	}
+
+	/**
+	 * No need to craft LUT 3x1D from identity. But there shouldn't be a
+	 * blend-to-output xform like this in first place.
+	 */
+	weston_assert_uint32_neq(compositor, xform->pre_curve.type,
+					     WESTON_COLOR_CURVE_TYPE_IDENTITY);
+
+	return weston_color_curve_to_3x1D_LUT(compositor, xform,
+					      WESTON_COLOR_CURVE_STEP_PRE,
+					      len_lut,
+					      false, /* forbid bad precision ? */
+					      err_msg);
+}
+
+static int
+drm_output_pick_color_xform(struct drm_output *output)
+{
+	struct weston_compositor *compositor = output->base.compositor;
+	struct drm_device *device = output->device;
+	struct drm_backend *b = device->backend;
+	struct drm_crtc_color_transform *drm_xform;
+	struct weston_color_transform *xform;
+	struct drm_color_lut *lut;
+	uint64_t lut_size;
+	uint32_t gamma_lut_blob_id;
+	float *cm_lut;
+	char *err_msg;
+	unsigned int i;
+	int ret;
+
+	assert(output->crtc);
+	assert(output->device);
+
+	/**
+	 * We use the blend-to-output color xform only when we are offloading
+	 * this transformation to KMS. That only happens when cfg option
+	 * offload-blend-to-output is true (which can only be enabled when
+	 * color-management is on).
+	 */
+	if (!compositor->color_manager || !compositor->offload_blend_to_output)
+		return 0;
+
+	xform = output->base.color_outcome->from_blend_to_output;
+
+	/**
+	 * First let's check if the xform has already been cached. If that's the
+	 * case, we make use of it.
+	 */
+	wl_list_for_each(drm_xform, &output->crtc->cached_color_xform_list, link) {
+		if (drm_xform->xform == xform) {
+			output->blend_to_output_xform = drm_xform;
+			output->base.from_blend_to_output_by_backend = true;
+			return 0;
+		}
+	}
+
+	lut_size = drm_property_get_value(&output->crtc->props_crtc[WDRM_CRTC_GAMMA_LUT_SIZE],
+					  output->crtc->props_crtc_drm, 0);
+	if (lut_size == 0)
+		return 0;
+
+	cm_lut = lut_3x1d_from_blend_to_output(compositor, xform, lut_size,
+					       &err_msg);
+	if (!cm_lut) {
+		drm_debug(b, "[output] failed to create 3x1D LUT for blend-to-output: %s\n",
+			     err_msg);
+		free(err_msg);
+		return -1;
+	}
+
+	lut = xzalloc(lut_size * sizeof(*lut));
+
+	for (i = 0; i < lut_size; i++) {
+		lut[i].red   = cm_lut[i] * 0xffff;
+		lut[i].green = cm_lut[i + lut_size] * 0xffff;
+		lut[i].blue  = cm_lut[i + 2 * lut_size] * 0xffff;
+	}
+
+	free(cm_lut);
+
+	ret = drmModeCreatePropertyBlob(device->drm.fd, lut, lut_size * sizeof(*lut),
+					&gamma_lut_blob_id);
+
+	free(lut);
+
+	if (ret < 0) {
+		drm_debug(b, "[output] failed to create blob for gamma LUT\n");
+		return -1;
+	}
+
+	/* Cache the xform. */
+	drm_xform = xzalloc(sizeof(*drm_xform));
+	drm_xform->blob_id = gamma_lut_blob_id;
+	drm_xform->crtc = output->crtc;
+	drm_xform->xform = xform;
+	wl_list_insert(&output->crtc->cached_color_xform_list, &drm_xform->link);
+	drm_xform->destroy_listener.notify = drm_crtc_color_transform_destroy_handler;
+	wl_signal_add(&drm_xform->xform->destroy_signal, &drm_xform->destroy_listener);
+
+	output->blend_to_output_xform = drm_xform;
+	output->base.from_blend_to_output_by_backend = true;
 
 	return 0;
 }
@@ -2168,8 +2381,11 @@ drm_crtc_create(struct drm_device *device, uint32_t crtc_id, uint32_t pipe)
 	if (!crtc)
 		goto ret;
 
+	wl_list_init(&crtc->cached_color_xform_list);
+
 	drm_property_info_populate(device, crtc_props, crtc->props_crtc,
 				   WDRM_CRTC__COUNT, props);
+	crtc->props_crtc_drm = props;
 	crtc->device = device;
 	crtc->crtc_id = crtc_id;
 	crtc->pipe = pipe;
@@ -2177,6 +2393,8 @@ drm_crtc_create(struct drm_device *device, uint32_t crtc_id, uint32_t pipe)
 
 	/* Add it to the last position of the DRM-backend CRTC list */
 	wl_list_insert(device->crtc_list.prev, &crtc->link);
+
+	return crtc;
 
 ret:
 	drmModeFreeObjectProperties(props);
@@ -2193,6 +2411,7 @@ drm_crtc_destroy(struct drm_crtc *crtc)
 
 	wl_list_remove(&crtc->link);
 	drm_property_info_free(crtc->props_crtc, WDRM_CRTC__COUNT);
+	drmModeFreeObjectProperties(crtc->props_crtc_drm);
 	free(crtc);
 }
 
@@ -2315,8 +2534,8 @@ get_scanout_formats(struct drm_device *device)
 
 	/* If we got here it means that dma-buf feedback is supported and that
 	 * the renderer has formats/modifiers to expose. */
-	assert(ec->renderer->get_supported_formats != NULL);
-	renderer_formats = ec->renderer->get_supported_formats(ec);
+	assert(ec->renderer->get_supported_dmabuf_formats != NULL);
+	renderer_formats = ec->renderer->get_supported_dmabuf_formats(ec);
 
 	scanout_formats = zalloc(sizeof(*scanout_formats));
 	if (!scanout_formats) {
@@ -2451,14 +2670,6 @@ drm_output_enable(struct weston_output *base)
 	while (should_wait_drm_events(device))
 		on_drm_input(device->drm.fd, 0 /* unused mask */, device);
 
-	if (!output->format) {
-		if (output->base.eotf_mode != WESTON_EOTF_MODE_SDR)
-			output->format =
-				pixel_format_get_info(DRM_FORMAT_XRGB2101010);
-		else
-			output->format = b->format;
-	}
-
 	output->connector_colorspace = wdrm_colorspace_from_output(&output->base);
 	if (output->connector_colorspace == WDRM_COLORSPACE__COUNT)
 		return -1;
@@ -2471,7 +2682,10 @@ drm_output_enable(struct weston_output *base)
 	if (ret < 0)
 		goto err_crtc;
 
-	if (drm_output_init_gamma_size(output) < 0)
+	if (drm_output_init_legacy_gamma_size(output) < 0)
+		goto err_planes;
+
+	if (drm_output_pick_color_xform(output) < 0)
 		goto err_planes;
 
 	if (b->pageflip_timeout)
@@ -2495,7 +2709,6 @@ drm_output_enable(struct weston_output *base)
 	output->base.assign_planes = drm_assign_planes;
 	output->base.set_dpms = drm_set_dpms;
 	output->base.switch_mode = drm_output_switch_mode;
-	output->base.set_gamma = drm_output_set_gamma;
 
 	if (device->atomic_modeset)
 		weston_output_update_capture_info(base, WESTON_OUTPUT_CAPTURE_SOURCE_WRITEBACK,
@@ -2535,6 +2748,7 @@ drm_output_deinit(struct weston_output *base)
 	else
 		drm_output_fini_egl(output);
 
+	drm_output_release_color_xform(output);
 	drm_output_deinit_planes(output);
 	drm_output_detach_crtc(output);
 

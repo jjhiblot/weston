@@ -652,7 +652,8 @@ float *
 weston_color_curve_to_3x1D_LUT(struct weston_compositor *compositor,
 			       struct weston_color_transform *xform,
 			       enum weston_color_curve_step step,
-			       uint32_t lut_size, char **err_msg);
+			       uint32_t lut_size, bool forbid_bad_precision,
+			       char **err_msg);
 
 void
 find_neighbors(struct weston_compositor *compositor, uint32_t len, float *array,
@@ -661,6 +662,12 @@ find_neighbors(struct weston_compositor *compositor, uint32_t len, float *array,
 float
 weston_inverse_evaluate_lut1d(struct weston_compositor *compositor,
 			      uint32_t len_lut, float *lut, float input);
+
+char *
+weston_color_curve_type_to_str(const struct weston_color_curve *curve);
+
+const char *
+weston_color_mapping_type_to_str(const struct weston_color_mapping *mapping);
 
 struct weston_color_transform *
 weston_color_transform_ref(struct weston_color_transform *xform);
