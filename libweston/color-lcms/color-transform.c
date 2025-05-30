@@ -124,10 +124,8 @@ cmlcms_color_transform_destroy(struct cmlcms_color_transform *xform)
 	wl_list_remove(&xform->link);
 
 	cmsFreeToneCurveTriple(xform->pre_curve);
-
-	cmsDeleteTransform(xform->cmap_3dlut);
-
 	cmsFreeToneCurveTriple(xform->post_curve);
+	cmlcms_color_transform_sampler_fini(&xform->sampler);
 
 	if (xform->lcms_ctx)
 		cmsDeleteContext(xform->lcms_ctx);
@@ -1357,11 +1355,11 @@ init_icc_to_icc_chain(struct cmlcms_color_transform *xform)
 
 	assert(chain_len <= ARRAY_LENGTH(chain));
 
-	weston_assert_ptr_null(cm->base.compositor, xform->cmap_3dlut);
-	xform->cmap_3dlut = xform_realize_icc_chain(xform, chain, chain_len,
-						    render_intent, allowed);
+	weston_assert_ptr_null(cm->base.compositor, xform->sampler.icc_chain);
+	xform->sampler.icc_chain = xform_realize_icc_chain(xform, chain, chain_len,
+							   render_intent, allowed);
 
-	return !!xform->cmap_3dlut;
+	return !!xform->sampler.icc_chain;
 }
 
 static void
@@ -1687,12 +1685,13 @@ cmlcms_color_transform_recipe_string(const struct cmlcms_color_transform_recipe 
 }
 
 static bool
-build_3d_lut(struct weston_compositor *compositor, cmsHTRANSFORM cmap_3dlut,
+build_3d_lut(struct weston_compositor *compositor,
+	     const struct cmlcms_color_transform_sampler *sampler,
 	     unsigned int len_shaper, float *shaper,
 	     unsigned int len_lut3d, float *lut3d)
 {
 	float divider = len_lut3d - 1;
-	float rgb_in[3], rgb_out[3];
+	struct weston_vec3f rgb_in, rgb_out;
 	uint32_t index, index_r, index_g, index_b;
 	float *curves[3];
 
@@ -1710,22 +1709,22 @@ build_3d_lut(struct weston_compositor *compositor, cmsHTRANSFORM cmap_3dlut,
 				 * neighbors of such point (x, y) and then use
 				 * linear interpolation to estimate x.
 				 */
-				rgb_in[0] = weston_inverse_evaluate_lut1d(compositor,len_shaper,
-									  curves[0],
-									  (float)index_r / divider);
-				rgb_in[1] = weston_inverse_evaluate_lut1d(compositor, len_shaper,
-									  curves[1],
-									  (float)index_g / divider);
-				rgb_in[2] = weston_inverse_evaluate_lut1d(compositor, len_shaper,
-									  curves[2],
-									  (float)index_b / divider);
+				rgb_in.r = weston_inverse_evaluate_lut1d(compositor,len_shaper,
+									 curves[0],
+									 (float)index_r / divider);
+				rgb_in.g = weston_inverse_evaluate_lut1d(compositor, len_shaper,
+									 curves[1],
+									 (float)index_g / divider);
+				rgb_in.b = weston_inverse_evaluate_lut1d(compositor, len_shaper,
+									 curves[2],
+									 (float)index_b / divider);
 
-				cmsDoTransform(cmap_3dlut, rgb_in, rgb_out, 1);
+				cmlcms_color_transform_sampler_eval(sampler, &rgb_out, &rgb_in, 1);
 
 				index = 3 * (index_r + len_lut3d * (index_g + len_lut3d * index_b));
-				lut3d[index    ] = rgb_out[0];
-				lut3d[index + 1] = rgb_out[1];
-				lut3d[index + 2] = rgb_out[2];
+				lut3d[index    ] = rgb_out.r;
+				lut3d[index + 1] = rgb_out.g;
+				lut3d[index + 2] = rgb_out.b;
 			}
 		}
 	}
@@ -1764,12 +1763,14 @@ is_monotonic(const float *lut, unsigned len)
 }
 
 static bool
-build_shaper(cmsContext lcms_ctx, cmsHTRANSFORM cmap_3dlut,
-	     unsigned int len_shaper, float *shaper)
+build_shaper(cmsContext lcms_ctx,
+	     const struct cmlcms_color_transform_sampler *sampler,
+	     unsigned int len_shaper,
+	     float *shaper)
 {
 	float *curves[3];
 	float divider = len_shaper - 1;
-	float rgb_in[3], rgb_out[3];
+	struct weston_vec3f rgb_in, rgb_out;
 	cmsToneCurve *tc[3] = { NULL };
 	unsigned int ch, i;
 	float smoothing_param;
@@ -1792,10 +1793,10 @@ build_shaper(cmsContext lcms_ctx, cmsHTRANSFORM cmap_3dlut,
 	curves[2] = &shaper[2 * len_shaper];
 
 	for (i = 0; i < len_shaper; i++) {
-		rgb_in[0] = rgb_in[1] = rgb_in[2] = (float)i / divider;
-		cmsDoTransform(cmap_3dlut, rgb_in, rgb_out, 1);
+		rgb_in.r = rgb_in.g = rgb_in.b = (float)i / divider;
+		cmlcms_color_transform_sampler_eval(sampler, &rgb_out, &rgb_in, 1);
 		for (ch = 0; ch < 3; ch++)
-			curves[ch][i] = ensure_unorm(rgb_out[ch]);
+			curves[ch][i] = ensure_unorm(rgb_out.el[ch]);
 	}
 
 	for (ch = 0; ch < 3; ch++) {
@@ -1832,10 +1833,10 @@ out:
 }
 
 /**
- * Based on [1]. We get cmsHTRANSFORM cmap_3dlut and decompose into a shaper
+ * Based on [1]. We get the sampler and decompose into a shaper
  * (3x1D LUT) + 3D LUT. With that, we can reduce the 3D LUT dimension size
- * without loosing precision. 3D LUT dimension size is problematic because it
- * demands n³ memory. In this function we construct such shaper.
+ * without losing precision. 3D LUT dimension size is problematic because it
+ * demands n³ memory.
  *
  * [1] https://www.littlecms.com/ASICprelinerization_CGIV08.pdf
  */
@@ -1848,12 +1849,12 @@ xform_to_shaper_plus_3dlut(struct weston_color_transform *xform_base,
 	struct weston_compositor *compositor = xform_base->cm->compositor;
 	bool ret;
 
-	ret = build_shaper(xform->lcms_ctx, xform->cmap_3dlut,
+	ret = build_shaper(xform->lcms_ctx, &xform->sampler,
 			   len_shaper, shaper);
 	if (!ret)
 		return false;
 
-	ret = build_3d_lut(compositor, xform->cmap_3dlut,
+	ret = build_3d_lut(compositor, &xform->sampler,
 			   len_shaper, shaper, len_lut3d, lut3d);
 	if (!ret)
 		return false;
