@@ -1363,18 +1363,26 @@ init_icc_to_icc_chain(struct cmlcms_color_transform *xform)
 }
 
 static void
+weston_color_curve_enum_set_from_params(struct weston_color_curve_enum *ecurve,
+					const struct weston_color_profile_params *p,
+					enum weston_tf_direction dir)
+{
+	unsigned i;
+
+	ecurve->tf = p->tf_info;
+	ecurve->tf_direction = dir;
+
+	for (i = 0; i < 3; i++)
+		ARRAY_COPY(ecurve->params[i], p->tf_params);
+}
+
+static void
 weston_color_curve_set_from_params(struct weston_color_curve *curve,
 				   const struct weston_color_profile_params *p,
 				   enum weston_tf_direction dir)
 {
-	unsigned i;
-
 	curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
-	curve->u.enumerated.tf = p->tf_info;
-	curve->u.enumerated.tf_direction = dir;
-
-	for (i = 0; i < 3; i++)
-		ARRAY_COPY(curve->u.enumerated.params[i], p->tf_params);
+	weston_color_curve_enum_set_from_params(&curve->u.enumerated, p, dir);
 }
 
 static void
