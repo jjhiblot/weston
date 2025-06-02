@@ -49,6 +49,7 @@
 
 #define MAX_NUM_IMAGES 5
 #define MAX_CONCURRENT_FRAMES 2
+//#define VK_PRINT_DMA_BUF_MODIERS 1
 
 enum vulkan_pipeline_texture_variant {
 	PIPELINE_VARIANT_NONE = 0,
