@@ -3532,9 +3532,9 @@ log_vulkan_phys_dev(VkPhysicalDevice phys_dev)
 	}
 
 	weston_log("Vulkan device: '%s'\n", props.deviceName);
-	weston_log(" Device type: '%s'\n", dev_type);
-	weston_log(" Supported API version: %u.%u.%u\n", api_major, api_minor, api_patch);
-	weston_log(" Driver version: %u.%u.%u\n", driver_major, driver_minor, driver_patch);
+	weston_log("  Device type: '%s'\n", dev_type);
+	weston_log("  Supported API version: %u.%u.%u\n", api_major, api_minor, api_patch);
+	weston_log("  Driver version: %u.%u.%u\n", driver_major, driver_minor, driver_patch);
 }
 
 static void
@@ -4228,15 +4228,15 @@ vulkan_renderer_display_create(struct weston_compositor *ec,
 	create_texture_image_dummy(vr); /* Workaround for solids */
 
 	weston_log("Vulkan features:\n");
-	weston_log_continue(STAMP_SPACE "wayland_surface: %s\n", yesno(vr->has_wayland_surface));
-	weston_log_continue(STAMP_SPACE "xcb_surface: %s\n", yesno(vr->has_xcb_surface));
-	weston_log_continue(STAMP_SPACE "incremental_present: %s\n", yesno(vr->has_incremental_present));
-	weston_log_continue(STAMP_SPACE "image_drm_format_modifier: %s\n", yesno(vr->has_image_drm_format_modifier));
-	weston_log_continue(STAMP_SPACE "external_semaphore_fd: %s\n", yesno(vr->has_external_semaphore_fd));
-	weston_log_continue(STAMP_SPACE "physical_device_drm: %s\n", yesno(vr->has_physical_device_drm));
-	weston_log_continue(STAMP_SPACE "external_memory_dma_buf: %s\n", yesno(vr->has_external_memory_dma_buf));
-	weston_log_continue(STAMP_SPACE "queue_family_foreign: %s\n", yesno(vr->has_queue_family_foreign));
-	weston_log_continue(STAMP_SPACE "semaphore_import_export: %s\n", yesno(vr->semaphore_import_export));
+	weston_log_continue(STAMP_SPACE "  wayland_surface: %s\n", yesno(vr->has_wayland_surface));
+	weston_log_continue(STAMP_SPACE "  xcb_surface: %s\n", yesno(vr->has_xcb_surface));
+	weston_log_continue(STAMP_SPACE "  incremental_present: %s\n", yesno(vr->has_incremental_present));
+	weston_log_continue(STAMP_SPACE "  image_drm_format_modifier: %s\n", yesno(vr->has_image_drm_format_modifier));
+	weston_log_continue(STAMP_SPACE "  external_semaphore_fd: %s\n", yesno(vr->has_external_semaphore_fd));
+	weston_log_continue(STAMP_SPACE "  physical_device_drm: %s\n", yesno(vr->has_physical_device_drm));
+	weston_log_continue(STAMP_SPACE "  external_memory_dma_buf: %s\n", yesno(vr->has_external_memory_dma_buf));
+	weston_log_continue(STAMP_SPACE "  queue_family_foreign: %s\n", yesno(vr->has_queue_family_foreign));
+	weston_log_continue(STAMP_SPACE "  semaphore_import_export: %s\n", yesno(vr->semaphore_import_export));
 
 	return 0;
 }
