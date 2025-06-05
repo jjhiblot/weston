@@ -1358,8 +1358,11 @@ init_icc_to_icc_chain(struct cmlcms_color_transform *xform)
 	weston_assert_ptr_null(cm->base.compositor, xform->sampler.icc_chain);
 	xform->sampler.icc_chain = xform_realize_icc_chain(xform, chain, chain_len,
 							   render_intent, allowed);
+	if (!xform->sampler.icc_chain)
+		return false;
 
-	return !!xform->sampler.icc_chain;
+	xform->sampler.element_mask |= CMLCMS_SAMPLER_ICC_CHAIN;
+	return true;
 }
 
 static void

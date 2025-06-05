@@ -201,9 +201,26 @@ struct color_transform_steps_mask {
 	uint8_t steps;
 };
 
+enum cmlcms_color_transform_sampler_elem {
+	CMLCMS_SAMPLER_CURVE1    = 0x01,
+	CMLCMS_SAMPLER_LIN1      = 0x02,
+	CMLCMS_SAMPLER_ICC_CHAIN = 0x04,
+	CMLCMS_SAMPLER_LIN2      = 0x08,
+	CMLCMS_SAMPLER_CURVE2    = 0x10,
+};
+
 /** A complete color transformation that can be numerically sampled */
 struct cmlcms_color_transform_sampler {
+	/** Or'd together from enum cmlcms_color_transform_sampler_elem */
+	uint8_t element_mask;
+
+	struct weston_color_curve_enum curve1;
+	struct weston_mat3f lin1_matrix;
+	struct weston_vec3f lin1_offset;
 	cmsHTRANSFORM icc_chain;
+	struct weston_mat3f lin2_matrix;
+	struct weston_vec3f lin2_offset;
+	struct weston_color_curve_enum curve2;
 };
 
 struct cmlcms_color_transform_recipe {

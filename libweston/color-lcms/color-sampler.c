@@ -30,6 +30,8 @@
 #include <lcms2.h>
 
 #include "color.h"
+#include "color-properties.h"
+#include "shared/weston-assert.h"
 #include "color-lcms.h"
 
 /** Release all sampler members. */
@@ -39,6 +41,53 @@ cmlcms_color_transform_sampler_fini(struct cmlcms_color_transform_sampler *s)
 	if (s->icc_chain) {
 		cmsDeleteTransform(s->icc_chain);
 		s->icc_chain = NULL;
+	}
+}
+
+static void
+eval_power(struct weston_vec3f *dst,
+	   const struct weston_vec3f *src,
+	   size_t len,
+	   enum weston_tf_direction dir,
+	   float g_r,
+	   float g_g,
+	   float g_b)
+{
+	struct weston_vec3f *end = dst + len;
+
+	if (dir == WESTON_INVERSE_TF) {
+		g_r = 1.0f / g_r;
+		g_g = 1.0f / g_g;
+		g_b = 1.0f / g_b;
+	}
+
+	for (; dst < end; dst++, src++) {
+		*dst = WESTON_VEC3F(
+			powf(src->r, g_r),
+			powf(src->g, g_g),
+			powf(src->b, g_b)
+		);
+	}
+}
+
+static void
+weston_color_curve_enum_eval(const struct weston_color_curve_enum *curve,
+			     struct weston_vec3f *dst,
+			     const struct weston_vec3f *src,
+			     size_t len)
+{
+	switch (curve->tf->tf) {
+	case WESTON_TF_POWER:
+		eval_power(dst, src, len, curve->tf_direction,
+			   curve->params[0][0], curve->params[1][0], curve->params[2][0]);
+		return;
+	case WESTON_TF_GAMMA22:
+		eval_power(dst, src, len, curve->tf_direction, 2.2f, 2.2f, 2.2f);
+		return;
+	default:
+		weston_log("Unimplemented transfer function: %s\n", curve->tf->desc);
+		weston_assert_not_reached(NULL, "unimplemented curve_enum_eval");
+		break;
 	}
 }
 
@@ -55,5 +104,41 @@ cmlcms_color_transform_sampler_eval(const struct cmlcms_color_transform_sampler 
 				    const struct weston_vec3f *src,
 				    size_t len)
 {
-	cmsDoTransform(s->icc_chain, src, dst, len);
+	const struct weston_vec3f *in = src;
+	struct weston_vec3f *end = dst + len;
+	struct weston_vec3f *out;
+
+	weston_assert_uint32_neq(NULL, s->element_mask, 0);
+
+	if (s->element_mask & CMLCMS_SAMPLER_CURVE1) {
+		weston_color_curve_enum_eval(&s->curve1, dst, in, len);
+		in = dst;
+	}
+
+	if (s->element_mask & CMLCMS_SAMPLER_LIN1) {
+		for (out = dst; out < end; out++, in++) {
+			*out = weston_v3f_add_v3f(weston_m3f_mul_v3f(s->lin1_matrix, *in),
+						  s->lin1_offset);
+		}
+		in = dst;
+	}
+
+	if (s->element_mask & CMLCMS_SAMPLER_ICC_CHAIN) {
+		cmsDoTransform(s->icc_chain, in, dst, len);
+		in = dst;
+	}
+
+	if (s->element_mask & CMLCMS_SAMPLER_LIN2) {
+		for (out = dst; out < end; out++, in++) {
+			*out = weston_v3f_add_v3f(weston_m3f_mul_v3f(s->lin2_matrix, *in),
+						  s->lin2_offset);
+		}
+		in = dst;
+	}
+
+	if (s->element_mask & CMLCMS_SAMPLER_CURVE2) {
+		weston_color_curve_enum_eval(&s->curve2, dst, in, len);
+		in = dst;
+	}
+
 }
