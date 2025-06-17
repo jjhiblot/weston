@@ -1405,9 +1405,13 @@ static void
 weston_color_mapping_set_from_m4f(struct weston_color_mapping *mapping,
 				  struct weston_mat4f mat)
 {
-	mapping->type = WESTON_COLOR_MAPPING_TYPE_MATRIX;
-	mapping->u.mat.matrix = weston_m3f_from_m4f_xyz(mat);
-	mapping->u.mat.offset = weston_v3f_from_v4f_xyz(mat.col[3]);
+	if (matrix_is_identity(mat, MATRIX_PRECISION_BITS)) {
+		mapping->type = WESTON_COLOR_MAPPING_TYPE_IDENTITY;
+	} else {
+		mapping->type = WESTON_COLOR_MAPPING_TYPE_MATRIX;
+		mapping->u.mat.matrix = weston_m3f_from_m4f_xyz(mat);
+		mapping->u.mat.offset = weston_v3f_from_v4f_xyz(mat.col[3]);
+	}
 }
 
 static bool
@@ -1708,8 +1712,7 @@ patch_color_mapping_matrix(struct weston_color_mapping *mapping,
 		break;
 	}
 
-	mapmat->matrix = weston_m3f_from_m4f_xyz(cmap);
-	mapmat->offset = weston_v3f_from_v4f_xyz(cmap.col[3]);
+	weston_color_mapping_set_from_m4f(mapping, cmap);
 }
 
 static bool
