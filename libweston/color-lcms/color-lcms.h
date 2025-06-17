@@ -288,6 +288,10 @@ cmlcms_color_transform_destroy(struct cmlcms_color_transform *xform);
 char *
 cmlcms_color_transform_recipe_string(const struct cmlcms_color_transform_recipe *recipe);
 
+char *
+cmlcms_color_sampler_string(int indent,
+			    const struct cmlcms_color_transform *xform);
+
 struct cmlcms_color_profile *
 ref_cprof(struct cmlcms_color_profile *cprof);
 
@@ -327,5 +331,10 @@ cmlcms_color_transform_sampler_eval(const struct cmlcms_color_transform_sampler 
 				    struct weston_vec3f *dst,
 				    const struct weston_vec3f *src,
 				    size_t len);
+
+void
+cmlcms_color_transform_sampler_details_fprint(FILE *fp,
+					      int indent,
+					      const struct cmlcms_color_transform_sampler *s);
 
 #endif /* WESTON_COLOR_LCMS_H */

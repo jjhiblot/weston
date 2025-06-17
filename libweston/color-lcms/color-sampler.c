@@ -134,5 +134,60 @@ cmlcms_color_transform_sampler_eval(const struct cmlcms_color_transform_sampler 
 		weston_color_curve_enum_eval(&s->curve2, dst, in, len);
 		in = dst;
 	}
+}
 
+static void
+sampler_curve_fprint(FILE *fp,
+		     int indent,
+		     const char *step,
+		     const struct weston_color_curve_enum *en)
+{
+	unsigned i;
+
+	fprintf(fp, "%*s%s, %s", indent, "", step, en->tf.info->desc);
+	if (en->tf.info->count_parameters > 0) {
+		fprintf(fp, ": R,G,B");
+		for (i = 0; i < en->tf.info->count_parameters; i++)
+			fprintf(fp, " % .4f", en->tf.params[i]);
+	}
+	fprintf(fp, "\n");
+}
+
+static void
+sampler_linear_fprint(FILE *fp,
+		      int indent,
+		      const char *step,
+		      struct weston_mat3f matrix,
+		      struct weston_vec3f offset)
+{
+	unsigned r, c;
+
+	fprintf(fp, "%*s%s\n", indent, "", step);
+	for (r = 0; r < 3; r++) {
+		fprintf(fp, "%*s", indent + 1, "");
+		for (c = 0; c < 3; c++)
+			fprintf(fp, " %8.4f", matrix.col[c].el[r]);
+		fprintf(fp, " %8.4f\n", offset.el[r]);
+	}
+}
+
+void
+cmlcms_color_transform_sampler_details_fprint(FILE *fp,
+					      int indent,
+					      const struct cmlcms_color_transform_sampler *s)
+{
+	if (s->element_mask & CMLCMS_SAMPLER_CURVE1)
+		sampler_curve_fprint(fp, indent, "curve1", &s->curve1);
+
+	if (s->element_mask & CMLCMS_SAMPLER_LIN1)
+		sampler_linear_fprint(fp, indent, "lin1", s->lin1_matrix, s->lin1_offset);
+
+	if (s->element_mask & CMLCMS_SAMPLER_ICC_CHAIN)
+		fprintf(fp, "%*sICC-to-ICC transform pipeline\n", indent, "");
+
+	if (s->element_mask & CMLCMS_SAMPLER_LIN2)
+		sampler_linear_fprint(fp, indent, "lin2", s->lin2_matrix, s->lin2_offset);
+
+	if (s->element_mask & CMLCMS_SAMPLER_CURVE2)
+		sampler_curve_fprint(fp, indent, "curve2", &s->curve2);
 }

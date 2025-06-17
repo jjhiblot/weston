@@ -1968,6 +1968,29 @@ cmlcms_color_transform_recipe_string(const struct cmlcms_color_transform_recipe 
 	return str;
 }
 
+char *
+cmlcms_color_sampler_string(int indent,
+			    const struct cmlcms_color_transform *xform)
+{
+	FILE *fp;
+	char *str = NULL;
+	size_t size = 0;
+
+	if (xform->base.steps_valid)
+		return NULL;
+
+	fp = open_memstream(&str, &size);
+	abort_oom_if_null(fp);
+
+	fprintf(fp, "%*sColor transform sampler for 3D LUT\n", indent, "");
+	cmlcms_color_transform_sampler_details_fprint(fp, indent + 2, &xform->sampler);
+
+	fclose(fp);
+	abort_oom_if_null(str);
+
+	return str;
+}
+
 static bool
 build_3d_lut(struct weston_compositor *compositor,
 	     const struct cmlcms_color_transform_sampler *sampler,
@@ -2214,6 +2237,12 @@ cmlcms_color_transform_create(struct weston_color_manager_lcms *cm,
 	free(str);
 
 	str = weston_color_transform_details_string(4, &xform->base);
+	if (str) {
+		weston_log_scope_printf(cm->transforms_scope, "%s", str);
+		free(str);
+	}
+
+	str = cmlcms_color_sampler_string(4, xform);
 	if (str) {
 		weston_log_scope_printf(cm->transforms_scope, "%s", str);
 		free(str);
