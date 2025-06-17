@@ -49,23 +49,18 @@ eval_power(struct weston_vec3f *dst,
 	   const struct weston_vec3f *src,
 	   size_t len,
 	   enum weston_tf_direction dir,
-	   float g_r,
-	   float g_g,
-	   float g_b)
+	   float g)
 {
 	struct weston_vec3f *end = dst + len;
 
-	if (dir == WESTON_INVERSE_TF) {
-		g_r = 1.0f / g_r;
-		g_g = 1.0f / g_g;
-		g_b = 1.0f / g_b;
-	}
+	if (dir == WESTON_INVERSE_TF)
+		g = 1.0f / g;
 
 	for (; dst < end; dst++, src++) {
 		*dst = WESTON_VEC3F(
-			powf(src->r, g_r),
-			powf(src->g, g_g),
-			powf(src->b, g_b)
+			powf(src->r, g),
+			powf(src->g, g),
+			powf(src->b, g)
 		);
 	}
 }
@@ -76,16 +71,15 @@ weston_color_curve_enum_eval(const struct weston_color_curve_enum *curve,
 			     const struct weston_vec3f *src,
 			     size_t len)
 {
-	switch (curve->tf->tf) {
+	switch (curve->tf.info->tf) {
 	case WESTON_TF_POWER:
-		eval_power(dst, src, len, curve->tf_direction,
-			   curve->params[0][0], curve->params[1][0], curve->params[2][0]);
+		eval_power(dst, src, len, curve->tf_direction, curve->tf.params[0]);
 		return;
 	case WESTON_TF_GAMMA22:
-		eval_power(dst, src, len, curve->tf_direction, 2.2f, 2.2f, 2.2f);
+		eval_power(dst, src, len, curve->tf_direction, 2.2f);
 		return;
 	default:
-		weston_log("Unimplemented transfer function: %s\n", curve->tf->desc);
+		weston_log("Unimplemented transfer function: %s\n", curve->tf.info->desc);
 		weston_assert_not_reached(NULL, "unimplemented curve_enum_eval");
 		break;
 	}
