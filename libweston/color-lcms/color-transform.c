@@ -1785,9 +1785,11 @@ init_icc_to_parametric(struct cmlcms_color_transform *xform)
 		xform->sampler.icc_chain = icc_chain;
 		xform->sampler.element_mask = CMLCMS_SAMPLER_ICC_CHAIN;
 
-		xform->sampler.lin2_matrix = weston_m3f_from_m4f_xyz(M);
-		xform->sampler.lin2_offset = weston_v3f_from_v4f_xyz(M.col[3]);
-		xform->sampler.element_mask |= CMLCMS_SAMPLER_LIN2;
+		if (!matrix_is_identity(M, MATRIX_PRECISION_BITS)) {
+			xform->sampler.lin2_matrix = weston_m3f_from_m4f_xyz(M);
+			xform->sampler.lin2_offset = weston_v3f_from_v4f_xyz(M.col[3]);
+			xform->sampler.element_mask |= CMLCMS_SAMPLER_LIN2;
+		}
 
 		if (xform->search_key.category == CMLCMS_CATEGORY_INPUT_TO_OUTPUT) {
 			weston_color_curve_enum_set_from_params(&xform->sampler.curve2,
@@ -1885,9 +1887,11 @@ init_parametric_to_icc(struct cmlcms_color_transform *xform)
 							in, WESTON_FORWARD_TF);
 		xform->sampler.element_mask = CMLCMS_SAMPLER_CURVE1;
 
-		xform->sampler.lin1_matrix = weston_m3f_from_m4f_xyz(M);
-		xform->sampler.lin1_offset = weston_v3f_from_v4f_xyz(M.col[3]);
-		xform->sampler.element_mask |= CMLCMS_SAMPLER_LIN1;
+		if (!matrix_is_identity(M, MATRIX_PRECISION_BITS)) {
+			xform->sampler.lin1_matrix = weston_m3f_from_m4f_xyz(M);
+			xform->sampler.lin1_offset = weston_v3f_from_v4f_xyz(M.col[3]);
+			xform->sampler.element_mask |= CMLCMS_SAMPLER_LIN1;
+		}
 
 		xform->sampler.icc_chain = icc_chain;
 		xform->sampler.element_mask |= CMLCMS_SAMPLER_ICC_CHAIN;
