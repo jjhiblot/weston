@@ -1372,7 +1372,20 @@ drm_output_apply_state_atomic(struct drm_output_state *state,
 			ret |= connector_add_prop(req, &head->connector,
 						  WDRM_CONNECTOR_CRTC_ID,
 						  crtc->crtc_id);
+
+			if (head->connector.hotplug_dirty) {
+				*flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+
+				drm_debug(b, "\t\t\t[CONN:%d] Found dirty. "
+					  "Allow modeset\n", head->connector.connector_id);
+				if (!(*flags & DRM_MODE_ATOMIC_TEST_ONLY)) {
+					head->connector.hotplug_dirty = false;
+					drm_debug(b, "\t\t\t[CONN:%d] Resetting dirty flag\n",
+						  head->connector.connector_id);
+				}
+			}
 		}
+
 
 		if (wb_screenshot_state == DRM_OUTPUT_WB_SCREENSHOT_PREPARE_COMMIT) {
 			ret |= connector_add_prop(req, &wb_state->wb->connector,
