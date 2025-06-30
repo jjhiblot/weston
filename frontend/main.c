@@ -767,6 +767,7 @@ usage(int error_code)
 		"  --use-vulkan\t\tUse the Vulkan renderer (deprecated alias for --renderer=vulkan)\n"
 		"  --no-outputs\t\tDo not create any virtual outputs\n"
 		"  --refresh-rate=RATE\tThe output refresh rate (in mHz)\n"
+		"  --egl-device-id=ID\tUse EGL device with the given ID with --renderer=gl\n"
 		"\n");
 #endif
 
@@ -3578,9 +3579,11 @@ load_headless_backend(struct weston_compositor *c,
 		{ WESTON_OPTION_BOOLEAN, "use-vulkan", 0, &force_vulkan },
 		{ WESTON_OPTION_STRING, "transform", 0, &transform },
 		{ WESTON_OPTION_BOOLEAN, "no-outputs", 0, &no_outputs },
+		{ WESTON_OPTION_INTEGER, "egl-device-id", 0, &config.egl_device_id },
 		{ WESTON_OPTION_INTEGER, "refresh-rate", 0, &config.refresh },
 	};
 	config.refresh = -1;
+	config.egl_device_id = -1;
 
 	parse_options(options, ARRAY_LENGTH(options), argc, argv);
 

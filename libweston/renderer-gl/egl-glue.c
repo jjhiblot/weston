@@ -599,6 +599,8 @@ gl_renderer_setup_egl_client_extensions(struct gl_renderer *gr)
 				 "eglQueryDisplayAttribEXT");
 		GET_PROC_ADDRESS(gr->query_device_string,
 				 "eglQueryDeviceStringEXT");
+		GET_PROC_ADDRESS(gr->query_devices,
+				 "eglQueryDevicesEXT");
 	}
 
 	if (egl_client_has(gr, EXTENSION_EXT_PLATFORM_BASE)) {

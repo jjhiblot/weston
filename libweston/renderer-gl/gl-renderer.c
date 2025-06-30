@@ -4597,6 +4597,33 @@ create_default_dmabuf_feedback(struct weston_compositor *ec,
 	return 0;
 }
 
+static void *gl_renderer_get_device_for_id(struct gl_renderer *gr, int egl_device_id)
+{
+	void *ret = NULL;
+	EGLint count, max;
+	EGLDeviceEXT *devices = NULL;
+	if (!gr->query_devices)
+		goto end;
+	if (!gr->query_devices(0, NULL, &max))
+		goto end;
+	devices = calloc(max, sizeof(EGLDeviceEXT));
+	if (!devices)
+		goto end;
+	if (!gr->query_devices(max, devices, &count))
+		goto end;
+	if (egl_device_id >= count) {
+		weston_log("warning: device ID out of bounds: %d\n", egl_device_id);
+		goto end;
+	}
+
+	ret = devices[egl_device_id];
+
+end:
+	if (devices)
+		free(devices);
+	return ret;
+}
+
 static int
 gl_renderer_display_create(struct weston_compositor *ec,
 			   const struct gl_renderer_display_options *options)
@@ -4635,7 +4662,18 @@ gl_renderer_display_create(struct weston_compositor *ec,
 	gr->base.output_set_border = gl_renderer_output_set_border;
 	gr->base.type = WESTON_RENDERER_GL;
 
-	if (gl_renderer_setup_egl_display(gr, options->egl_native_display) < 0)
+	if (!options->egl_native_display && options->egl_device_id >= 0) {
+		void *device = gl_renderer_get_device_for_id(gr, options->egl_device_id);
+		if (device) {
+			EGLenum platform = gr->platform;
+			gr->platform = EGL_PLATFORM_DEVICE_EXT;
+			if (gl_renderer_setup_egl_display(gr, device) < 0)
+				gr->platform = platform;
+		}
+	}
+
+	if (gr->platform != EGL_PLATFORM_DEVICE_EXT &&
+			gl_renderer_setup_egl_display(gr, options->egl_native_display) < 0)
 		goto fail;
 
 	gr->allocator = gl_renderer_allocator_create(gr, options);

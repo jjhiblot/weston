@@ -70,6 +70,8 @@ struct gl_renderer_display_options {
 	const struct pixel_format_info **formats;
 	/** The \c formats array length */
 	unsigned formats_count;
+	/** Override EGL device to use if egl_native_display is unset */
+	int egl_device_id;
 };
 
 struct gl_renderer_output_options {

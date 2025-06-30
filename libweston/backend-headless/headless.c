@@ -668,6 +668,7 @@ headless_backend_create(struct weston_compositor *compositor,
 				.egl_native_display = NULL,
 				.formats = b->formats,
 				.formats_count = b->formats_count,
+				.egl_device_id = config->egl_device_id,
 			};
 			ret = weston_compositor_init_renderer(compositor,
 							      WESTON_RENDERER_GL,

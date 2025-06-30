@@ -330,6 +330,10 @@ Give all outputs a refresh rate of
 .IR N " mHz (60,000 mHz by default)."
 Supported values range from 0 mHz to 1,000,000 mHz. 0 is a special value
 that repaints as soon as possible on capture requests only, not on damages.
+.TP
+.B \-\-egl\-device\-id\fR=\fIID\fR
+Use the EGL device with the given ID with the EGL renderer. By default, the
+device associated with the EGL Default Display is chosen.
 .
 .SS lua shell options:
 .TP
