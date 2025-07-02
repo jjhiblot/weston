@@ -196,7 +196,8 @@ print_egl_config_ints(FILE *fp, EGLDisplay egldpy, EGLConfig eglconfig)
 }
 
 static void
-print_egl_config_info(FILE *fp, EGLDisplay egldpy, EGLConfig eglconfig)
+print_egl_config_info(FILE *fp, struct gl_renderer *gr, EGLDisplay egldpy,
+		      EGLenum platform, EGLConfig eglconfig)
 {
 	EGLint value;
 
@@ -211,14 +212,24 @@ print_egl_config_info(FILE *fp, EGLDisplay egldpy, EGLConfig eglconfig)
 	fputs(" vis_id: ", fp);
 	if (eglGetConfigAttrib(egldpy, eglconfig, EGL_NATIVE_VISUAL_ID, &value)) {
 		if (value != 0) {
-			const struct pixel_format_info *p;
+			const struct pixel_format_info *p = NULL;
 
-			p = pixel_format_get_info(value);
+			if (platform == EGL_PLATFORM_GBM_KHR)
+				p = pixel_format_get_info(value);
+
 			if (p) {
 				fprintf(fp, "%s (0x%x)",
 					p->drm_format_name, (unsigned)value);
 			} else {
-				fprintf(fp, "0x%x", (unsigned)value);
+				const char *type = "";
+
+				if (egl_display_has(gr, EXTENSION_EXT_PIXEL_FORMAT_FLOAT) &&
+				    eglGetConfigAttrib(egldpy, eglconfig,
+						       EGL_COLOR_COMPONENT_TYPE_EXT, &value) &&
+				    value == EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT)
+					type = " (floating-point)";
+
+				fprintf(fp, "0x%x%s", (unsigned)value, type);
 			}
 		} else {
 			fputs("0", fp);
@@ -229,7 +240,7 @@ print_egl_config_info(FILE *fp, EGLDisplay egldpy, EGLConfig eglconfig)
 }
 
 static void
-log_all_egl_configs(EGLDisplay egldpy)
+log_all_egl_configs(struct gl_renderer *gr, EGLDisplay egldpy, EGLenum platform)
 {
 	EGLint count = 0;
 	EGLConfig *configs;
@@ -255,7 +266,7 @@ log_all_egl_configs(EGLDisplay egldpy)
 		goto out;
 
 	for (i = 0; i < count; i++) {
-		print_egl_config_info(fp, egldpy, configs[i]);
+		print_egl_config_info(fp, gr, egldpy, platform, configs[i]);
 		fputc(0, fp);
 		fflush(fp);
 		weston_log_continue(STAMP_SPACE "%s\n", strbuf);
@@ -270,7 +281,8 @@ out:
 }
 
 void
-log_egl_config_info(EGLDisplay egldpy, EGLConfig eglconfig)
+log_egl_config_info(struct gl_renderer *gr, EGLDisplay egldpy, EGLenum platform,
+		    EGLConfig eglconfig)
 {
 	char *strbuf = NULL;
 	size_t strsize = 0;
@@ -278,7 +290,7 @@ log_egl_config_info(EGLDisplay egldpy, EGLConfig eglconfig)
 
 	fp = open_memstream(&strbuf, &strsize);
 	if (fp) {
-		print_egl_config_info(fp, egldpy, eglconfig);
+		print_egl_config_info(fp, gr, egldpy, platform, eglconfig);
 		fclose(fp);
 	}
 
@@ -480,7 +492,7 @@ gl_renderer_get_egl_config(struct gl_renderer *gr,
 						   formats, formats_count);
 		weston_log("No EGLConfig matches %s.\n", what);
 		free(what);
-		log_all_egl_configs(gr->egl_display);
+		log_all_egl_configs(gr, gr->egl_display, gr->platform);
 		return EGL_NO_CONFIG_KHR;
 	}
 
