@@ -151,13 +151,15 @@ query_dmabuf_modifier_support(struct vulkan_renderer *vr, const struct pixel_for
 		int ret = weston_drm_format_add_modifier(fmt, modifier);
 		assert(ret == 0);
 
+#ifdef VK_PRINT_DMA_BUF_MODIERS
 		char *modifier_name = drmGetFormatModifierName(modifier);
-		weston_log("DRM dmabuf format %s (0x%08x) modifier %s (0x%016lx)\n",
+		weston_log("  DRM dmabuf format %s (0x%08x) modifier %s (0x%016lx)\n",
 			   format->drm_format_name ? format->drm_format_name : "<unknown>",
 			   format->format,
 			   modifier_name ? modifier_name : "<unknown>",
 			   modifier);
 		free(modifier_name);
+#endif
 		return;
 	}
 
@@ -190,15 +192,16 @@ query_dmabuf_modifier_support(struct vulkan_renderer *vr, const struct pixel_for
 
 		int ret = weston_drm_format_add_modifier(fmt, m.drmFormatModifier);
 		assert(ret == 0);
-
+#ifdef VK_PRINT_DMA_BUF_MODIERS
 		char *modifier_name = drmGetFormatModifierName(m.drmFormatModifier);
-		weston_log("DRM dmabuf format %s (0x%08x) modifier %s (0x%016lx) %d planes\n",
+		weston_log("  DRM dmabuf format %s (0x%08x) modifier %s (0x%016lx) %d planes\n",
 			   format->drm_format_name ? format->drm_format_name : "<unknown>",
 			   format->format,
 			   modifier_name ? modifier_name : "<unknown>",
 			   m.drmFormatModifier,
 			   m.drmFormatModifierPlaneCount);
 		free(modifier_name);
+#endif
 
 	}
 
@@ -227,9 +230,11 @@ vulkan_renderer_query_dmabuf_format(struct vulkan_renderer *vr, const struct pix
 	fmt = weston_drm_format_array_add_format(&vr->supported_formats, format->format);
 	assert(fmt);
 
-	weston_log("DRM dmabuf format %s (0x%08x)\n",
+#ifdef VK_PRINT_DMA_BUF_MODIERS
+	weston_log("  DRM dmabuf format %s (0x%08x)\n",
 		   format->drm_format_name ? format->drm_format_name : "<unknown>",
 		   format->format);
+#endif
 
 	query_dmabuf_modifier_support(vr, format, fmt);
 
