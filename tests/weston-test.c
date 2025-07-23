@@ -213,8 +213,12 @@ test_seat_init(struct weston_test *test)
 
 	/* add devices */
 	weston_seat_init_pointer(&test->seat);
-	if (weston_seat_init_keyboard(&test->seat, NULL) < 0)
+	if (weston_seat_init_keyboard(&test->seat, NULL) < 0) {
+		weston_seat_release_pointer(&test->seat);
+		weston_seat_release(&test->seat);
+		test->is_seat_initialized = false;
 		return -1;
+	}
 	weston_seat_init_touch(&test->seat);
 	touch_device_add(test);
 
@@ -818,8 +822,7 @@ handle_compositor_destroy(struct wl_listener *listener,
 
 	data->wl_client = NULL;
 
-	wl_list_remove(&test->layer.view_list.link);
-	wl_list_remove(&test->layer.link);
+	weston_layer_fini(&test->layer);
 
 	weston_log_scope_destroy(test->log);
 	free(test);
@@ -832,6 +835,7 @@ wet_module_init(struct weston_compositor *ec,
 	struct weston_test *test;
 	struct weston_output *output;
 	struct wl_event_loop *loop;
+	struct weston_test_output *to, *tmp;
 
 	test = zalloc(sizeof *test);
 	if (test == NULL)
@@ -874,6 +878,18 @@ wet_module_init(struct weston_compositor *ec,
 	return 0;
 
 out_free:
+	if (test->log)
+		weston_log_scope_destroy(test->log);
+
+	wl_list_for_each_safe(to, tmp, &test->output_list, link) {
+		wl_list_remove(&to->repaint_listener.link);
+		wl_list_remove(&to->link);
+		free(to);
+	}
+
+	weston_layer_fini(&test->layer);
+
+	wl_list_remove(&test->output_destroyed_listener.link);
 	wl_list_remove(&test->destroy_listener.link);
 	free(test);
 	return -1;
