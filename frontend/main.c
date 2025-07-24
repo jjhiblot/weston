@@ -2543,11 +2543,10 @@ wet_output_compute_output_from_mirror(struct weston_output *output,
 	assert(output->native_mode_copy.width);
 	assert(output->native_mode_copy.height);
 
-	mode->width = output->native_mode_copy.width /
-			mirror->current_scale;
-
-	mode->height = output->native_mode_copy.height /
-			mirror->current_scale;
+	convert_size_by_transform_scale(&mode->width, &mode->height,
+				output->native_mode_copy.width, output->native_mode_copy.height,
+				output->transform,
+				mirror->current_scale);
 
 	mode->refresh = output->native_mode_copy.refresh;
 	*scale = output->current_scale;
