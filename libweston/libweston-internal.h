@@ -645,12 +645,6 @@ weston_surface_build_buffer_matrix(const struct weston_surface *surface,
 void
 weston_output_update_matrix(struct weston_output *output);
 
-void
-convert_size_by_transform_scale(int32_t *width_out, int32_t *height_out,
-				int32_t width, int32_t height,
-				uint32_t transform,
-				int32_t scale);
-
 /* User authentication for remote backends */
 
 bool
