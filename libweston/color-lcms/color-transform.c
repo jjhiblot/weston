@@ -1,5 +1,5 @@
 /*
- * Copyright 2021-2022 Collabora, Ltd.
+ * Copyright 2021-2025 Collabora, Ltd.
  * Copyright 2021-2022 Advanced Micro Devices, Inc.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -1015,13 +1015,7 @@ optimize_float_pipeline(cmsPipeline **lut, cmsContext context_id,
 {
 	lcms_optimize_pipeline(lut, context_id);
 
-	if (translate_pipeline(xform, *lut)) {
-		xform->status = CMLCMS_TRANSFORM_OPTIMIZED;
-		xform->base.steps_valid = true;
-	} else {
-		xform->status = CMLCMS_TRANSFORM_NON_OPTIMIZED;
-		xform->base.steps_valid = false;
-	}
+	xform->base.steps_valid = translate_pipeline(xform, *lut);
 }
 
 static const char *
@@ -1273,11 +1267,11 @@ xform_realize_chain(struct cmlcms_color_transform *xform)
 	struct lcmsProfilePtr extra = { NULL };
 	cmsUInt32Number dwFlags;
 
-	/* TODO: address this when we implement param color profiles.*/
-	if (output_profile->type == CMLCMS_PROFILE_TYPE_PARAMS ||
-	    (xform->search_key.input_profile &&
-	     xform->search_key.input_profile->type == CMLCMS_PROFILE_TYPE_PARAMS))
-		return false;
+	weston_assert_uint32_eq(cm->base.compositor, output_profile->type, CMLCMS_PROFILE_TYPE_ICC);
+	if (xform->search_key.input_profile) {
+		weston_assert_uint32_eq(cm->base.compositor, xform->search_key.input_profile->type,
+					CMLCMS_PROFILE_TYPE_ICC);
+	}
 
 	render_intent = xform->search_key.render_intent;
 
@@ -1326,7 +1320,7 @@ xform_realize_chain(struct cmlcms_color_transform *xform)
 	abort_oom_if_null(xform->lcms_ctx);
 	cmsSetLogErrorHandlerTHR(xform->lcms_ctx, lcms_xform_error_logger);
 
-	assert(xform->status == CMLCMS_TRANSFORM_FAILED);
+	weston_assert_ptr_null(cm->base.compositor, xform->cmap_3dlut);
 	/* transform_factory() is invoked by this call. */
 	dwFlags = render_intent->bps ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0;
 	xform->cmap_3dlut = cmsCreateMultiprofileTransformTHR(xform->lcms_ctx,
@@ -1341,20 +1335,9 @@ xform_realize_chain(struct cmlcms_color_transform *xform)
 	if (!xform->cmap_3dlut)
 		goto failed;
 
-	switch (xform->status) {
-	case CMLCMS_TRANSFORM_FAILED:
-		goto failed;
-	case CMLCMS_TRANSFORM_OPTIMIZED:
-		break;
-	case CMLCMS_TRANSFORM_NON_OPTIMIZED:
-		/*
-		 * Given the chain formed above, blend-to-output should be
-		 * optimized.
-		 */
-		weston_assert_uint32_neq(cm->base.compositor, xform->search_key.category,
-					 CMLCMS_CATEGORY_BLEND_TO_OUTPUT);
-		break;
-	}
+	/* Blend-to-output should always have valid steps. */
+	if (xform->search_key.category == CMLCMS_CATEGORY_BLEND_TO_OUTPUT)
+		weston_assert_true(cm->base.compositor, xform->base.steps_valid);
 
 	return true;
 
@@ -1365,8 +1348,293 @@ failed:
 	return false;
 }
 
+static void
+weston_color_curve_set_from_params(struct weston_color_curve *curve,
+				   const struct weston_color_profile_params *p,
+				   enum weston_tf_direction dir)
+{
+	unsigned i;
+
+	curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
+	curve->u.enumerated.tf = p->tf_info;
+	curve->u.enumerated.tf_direction = dir;
+
+	for (i = 0; i < 3; i++)
+		ARRAY_COPY(curve->u.enumerated.params[i], p->tf_params);
+}
+
+static void
+weston_color_mapping_set_from_m4f(struct weston_color_mapping *mapping,
+				  struct weston_mat4f mat)
+{
+	mapping->type = WESTON_COLOR_MAPPING_TYPE_MATRIX;
+	mapping->u.mat.matrix = weston_m3f_from_m4f_xyz(mat);
+	mapping->u.mat.offset = weston_v3f_from_v4f_xyz(mat.col[3]);
+}
+
+static bool
+init_blend_to_parametric(struct cmlcms_color_transform *xform)
+{
+	struct weston_color_profile_params *out = xform->search_key.output_profile->params;
+
+	weston_assert_uint32_eq(xform->base.cm->compositor,
+				xform->search_key.output_profile->type,
+				CMLCMS_PROFILE_TYPE_PARAMS);
+
+	/*
+	 * For blend-to-output with a parametric output profile, all we need
+	 * is to electrically encode for the output with the inverse TF.
+	 *
+	 * In the input to the TF RGB 0,0,0 corresponds to min_luminance and
+	 * RGB 1,1,1 corresponds to max_luminance.
+	 */
+
+	weston_color_curve_set_from_params(&xform->base.pre_curve, out, WESTON_INVERSE_TF);
+	xform->base.mapping.type = WESTON_COLOR_MAPPING_TYPE_IDENTITY;
+	xform->base.post_curve.type = WESTON_COLOR_CURVE_TYPE_IDENTITY;
+	xform->base.steps_valid = true;
+
+	return true;
+}
+
+struct rendering_intent_flags {
+	bool black_point_compensation;
+	bool white_point_adaptation;
+	bool perceptual;
+	bool saturate;
+};
+
+static struct rendering_intent_flags
+rendering_intent_to_flags(enum weston_render_intent intent)
+{
+	struct rendering_intent_flags flags = {0};
+
+	switch (intent) {
+	case WESTON_RENDER_INTENT_ABSOLUTE:
+		break;
+	case WESTON_RENDER_INTENT_RELATIVE:
+		flags.white_point_adaptation = true;
+		break;
+	case WESTON_RENDER_INTENT_RELATIVE_BPC:
+		flags.white_point_adaptation = true;
+		flags.black_point_compensation = true;
+		break;
+	case WESTON_RENDER_INTENT_PERCEPTUAL:
+		flags.white_point_adaptation = true;
+		flags.black_point_compensation = true;
+		flags.perceptual = true;
+		break;
+	case WESTON_RENDER_INTENT_SATURATION:
+		flags.white_point_adaptation = true;
+		flags.black_point_compensation = true;
+		flags.saturate = true;
+		break;
+	}
+
+	return flags;
+}
+
+static bool
+rgb_to_rgb_matrix(struct weston_mat4f *mat,
+		  const struct weston_color_profile_params *in,
+		  const struct weston_color_profile_params *out,
+		  enum weston_render_intent intent,
+		  char **errmsg)
+{
+	struct rendering_intent_flags flags = rendering_intent_to_flags(intent);
+
+	/**
+	 * The matrix input is optical where RGB 0,0,0 corresponds to
+	 * min_luminance and RGB 1,1,1 corresponds to max_luminance.
+	 *
+	 * The matrix output shall be the same except with output
+	 * min_luminance and max_luminance.
+	 */
+	struct weston_mat4f M;
+
+	struct weston_mat3f npm_in;
+	struct weston_mat3f npm_out_inv;
+	struct weston_mat3f p2p;
+	float v;
+
+	/* Convert input [0, 1] scale to cd/m² */
+	v = in->max_luminance - in->min_luminance;
+	M = weston_m4f_scaling(v, v, v);
+	v = in->min_luminance;
+	M = weston_m4f_mul_m4f(weston_m4f_translation(v, v, v), M);
+
+	if (flags.black_point_compensation) {
+		/* With BPC, map input [target_min, reference] to [0, 1]. */
+		v = -in->target_min_luminance;
+		M = weston_m4f_mul_m4f(weston_m4f_translation(v, v, v), M);
+		v = 1.0f / (in->reference_white_luminance - in->target_min_luminance);
+		M = weston_m4f_mul_m4f(weston_m4f_scaling(v, v, v), M);
+	} else {
+		/* Without BPC, map [0, input reference] to [0, 1]. */
+		v = 1.0f / in->reference_white_luminance;
+		M = weston_m4f_mul_m4f(weston_m4f_scaling(v, v, v), M);
+	}
+
+	/* Color space conversion */
+	if (!weston_normalized_primary_matrix_init(&npm_in,
+						   &in->primaries, WESTON_NPM_FORWARD)) {
+		str_printf(errmsg, "Could not compute NPM from input primaries. "
+				   "The primaries or white point may be invalid.");
+		return false;
+	}
+	if (!weston_normalized_primary_matrix_init(&npm_out_inv,
+						   &out->primaries, WESTON_NPM_INVERSE)) {
+		str_printf(errmsg, "Could not compute inverse NPM from output primaries. "
+				   "The primaries or white point may be invalid.");
+		return false;
+	}
+
+	p2p = npm_in;
+	if (flags.white_point_adaptation) {
+		struct weston_mat3f chad =
+			weston_bradford_adaptation(in->primaries.white_point,
+						   out->primaries.white_point);
+		p2p = weston_m3f_mul_m3f(chad, p2p);
+	}
+	p2p = weston_m3f_mul_m3f(npm_out_inv, p2p);
+	M = weston_m4f_mul_m4f(weston_m4f_from_m3f_v3f(p2p, WESTON_VEC3F_ZERO), M);
+
+	if (flags.perceptual) {
+		/* TODO: Dynamic range adjustment */
+		/* TODO: target color volume */
+	}
+
+	/* TODO: flags.saturation */
+
+	/*
+	 * The input reference white luminance is RGB 1,1,1. To map input
+	 * reference to output reference, we reinterpret RGB 1,1,1 as the output
+	 * reference white luminance. RGB 0,0,0 is 0 cd/m² at this point.
+	 * The reinterpretation is a significant semantic action, but it
+	 * requires no code to implement.
+	 */
+
+	if (flags.black_point_compensation) {
+		/* With BPC, map [0, 1] to output [target_min, reference]. */
+		v = out->reference_white_luminance - out->target_min_luminance;
+		M = weston_m4f_mul_m4f(weston_m4f_scaling(v, v, v), M);
+		v = out->target_min_luminance;
+		M = weston_m4f_mul_m4f(weston_m4f_translation(v, v, v), M);
+	} else {
+		/* Without BPC, map [0, 1] to [0, output reference]. */
+		v = out->reference_white_luminance;
+		M = weston_m4f_mul_m4f(weston_m4f_scaling(v, v, v), M);
+	}
+
+	/* Convert cd/m² to output [0, 1] scale. */
+	v = -out->min_luminance;
+	M = weston_m4f_mul_m4f(weston_m4f_translation(v, v, v), M);
+	v = 1.0f / (out->max_luminance - out->min_luminance);
+	M = weston_m4f_mul_m4f(weston_m4f_scaling(v, v, v), M);
+
+	*mat = M;
+	return true;
+}
+
+static bool
+init_parametric_to_parametric(struct cmlcms_color_transform *xform)
+{
+	const struct cmlcms_color_transform_recipe *recipe = &xform->search_key;
+	struct weston_color_manager_lcms *cm = to_cmlcms(xform->base.cm);
+	struct weston_mat4f mat;
+	char *errmsg = NULL;
+
+	weston_assert_uint32_eq(cm->base.compositor,
+				recipe->input_profile->type,
+				CMLCMS_PROFILE_TYPE_PARAMS);
+	weston_assert_uint32_eq(cm->base.compositor,
+				recipe->output_profile->type,
+				CMLCMS_PROFILE_TYPE_PARAMS);
+
+	/*
+	 * Decode input TF
+	 *
+	 * The TF is assumed to map pixel values to [0, 1] range where
+	 * RGB 0,0,0 corresponds to min_luminance and
+	 * RGB 1,1,1 corresponds to max_luminance.
+	 */
+	weston_color_curve_set_from_params(&xform->base.pre_curve,
+					   recipe->input_profile->params, WESTON_FORWARD_TF);
+
+	if (!rgb_to_rgb_matrix(&mat,
+			       recipe->input_profile->params,
+			       recipe->output_profile->params,
+			       recipe->render_intent->intent,
+			       &errmsg)) {
+		weston_log_scope_printf(cm->transforms_scope, "%s\n", errmsg);
+		free(errmsg);
+		return false;
+	}
+
+	weston_color_mapping_set_from_m4f(&xform->base.mapping, mat);
+
+	/* TODO: Use HLG OOTF for gamma correction? */
+	/* TODO: try https://gitlab.freedesktop.org/pq/color-and-hdr/-/issues/45 */
+
+	switch (recipe->category) {
+	case CMLCMS_CATEGORY_INPUT_TO_BLEND:
+		xform->base.post_curve.type = WESTON_COLOR_CURVE_TYPE_IDENTITY;
+		break;
+	case CMLCMS_CATEGORY_INPUT_TO_OUTPUT:
+		weston_color_curve_set_from_params(&xform->base.post_curve,
+						   recipe->output_profile->params,
+						   WESTON_INVERSE_TF);
+		break;
+	case CMLCMS_CATEGORY_BLEND_TO_OUTPUT:
+		weston_assert_not_reached(xform->base.cm->compositor,
+					  "blend-to-output handled elsewhere");
+	}
+
+	xform->base.steps_valid = true;
+
+	return true;
+}
+
+enum cmlcms_color_transform_type {
+	CMLCMS_BLEND_TO_ICC   = 0x0,
+	CMLCMS_BLEND_TO_PARAM = 0x1,
+	CMLCMS_ICC_TO_ICC     = 0x2,
+	CMLCMS_ICC_TO_PARAM   = 0x3,
+	CMLCMS_PARAM_TO_ICC   = 0x4,
+	CMLCMS_PARAM_TO_PARAM = 0x5
+};
+
+static enum cmlcms_color_transform_type
+get_transform_type(const struct cmlcms_color_transform *xform)
+{
+	const struct cmlcms_color_transform_recipe *recipe = &xform->search_key;
+	unsigned t = 0x0;
+
+	switch (recipe->output_profile->type) {
+	case CMLCMS_PROFILE_TYPE_ICC:
+		t += 0x0;
+		break;
+	case CMLCMS_PROFILE_TYPE_PARAMS:
+		t += 0x1;
+		break;
+	}
+
+	if (recipe->input_profile) {
+		switch (recipe->input_profile->type) {
+		case CMLCMS_PROFILE_TYPE_ICC:
+			t += 0x2;
+			break;
+		case CMLCMS_PROFILE_TYPE_PARAMS:
+			t += 0x4;
+			break;
+		}
+	}
+
+	return (enum cmlcms_color_transform_type)t;
+}
+
 char *
-cmlcms_color_transform_search_param_string(const struct cmlcms_color_transform_search_param *search_key)
+cmlcms_color_transform_recipe_string(const struct cmlcms_color_transform_recipe *recipe)
 {
 	const char *input_prof_desc = "none";
 	unsigned input_prof_id = 0;
@@ -1375,24 +1643,24 @@ cmlcms_color_transform_search_param_string(const struct cmlcms_color_transform_s
 	const char *intent_desc = "none";
 	char *str;
 
-	if (search_key->input_profile) {
-		input_prof_desc = search_key->input_profile->base.description;
-		input_prof_id = search_key->input_profile->base.id;
+	if (recipe->input_profile) {
+		input_prof_desc = recipe->input_profile->base.description;
+		input_prof_id = recipe->input_profile->base.id;
 	}
 
-	if (search_key->output_profile) {
-		output_prof_desc = search_key->output_profile->base.description;
-		output_prof_id = search_key->output_profile->base.id;
+	if (recipe->output_profile) {
+		output_prof_desc = recipe->output_profile->base.description;
+		output_prof_id = recipe->output_profile->base.id;
 	}
 
-	if (search_key->render_intent)
-		intent_desc = search_key->render_intent->desc;
+	if (recipe->render_intent)
+		intent_desc = recipe->render_intent->desc;
 
 	str_printf(&str, "  category: %s\n" \
 			 "  input profile p%u: %s\n" \
 			 "  output profile p%u: %s\n" \
 			 "  render intent: %s\n",
-			 cmlcms_category_name(search_key->category),
+			 cmlcms_category_name(recipe->category),
 			 input_prof_id, input_prof_desc,
 			 output_prof_id, output_prof_desc,
 			 intent_desc);
@@ -1577,39 +1845,66 @@ xform_to_shaper_plus_3dlut(struct weston_color_transform *xform_base,
 	return true;
 }
 
+static void
+cmlcms_color_transform_recipe_copy(struct cmlcms_color_transform_recipe *dst,
+				   const struct cmlcms_color_transform_recipe *src)
+{
+	dst->category = src->category;
+	dst->input_profile = ref_cprof(src->input_profile);
+	dst->output_profile = ref_cprof(src->output_profile);
+	dst->render_intent = src->render_intent;
+}
+
 static struct cmlcms_color_transform *
 cmlcms_color_transform_create(struct weston_color_manager_lcms *cm,
-			      const struct cmlcms_color_transform_search_param *search_param)
+			      const struct cmlcms_color_transform_recipe *recipe)
 {
 	struct cmlcms_color_transform *xform;
 	const char *err_msg = NULL;
+	bool ret = false;
 	char *str;
 
 	xform = xzalloc(sizeof *xform);
 	weston_color_transform_init(&xform->base, &cm->base);
 	wl_list_init(&xform->link);
 	xform->base.to_shaper_plus_3dlut = xform_to_shaper_plus_3dlut;
-	xform->search_key = *search_param;
-	xform->search_key.input_profile = ref_cprof(search_param->input_profile);
-	xform->search_key.output_profile = ref_cprof(search_param->output_profile);
+	cmlcms_color_transform_recipe_copy(&xform->search_key, recipe);
 
 	weston_log_scope_printf(cm->transforms_scope,
 				"New color transformation: t%u\n", xform->base.id);
-	str = cmlcms_color_transform_search_param_string(&xform->search_key);
+	str = cmlcms_color_transform_recipe_string(&xform->search_key);
 	weston_log_scope_printf(cm->transforms_scope, "%s", str);
 	free(str);
 
-	if (!ensure_output_profile_extract(search_param->output_profile, cm->lcms_ctx,
+	if (!ensure_output_profile_extract(recipe->output_profile, cm->lcms_ctx,
 					   cmlcms_reasonable_1D_points(), &err_msg))
 		goto error;
 
-	if (!xform_realize_chain(xform)) {
-		err_msg = "xform_realize_chain failed";
+	switch (get_transform_type(xform)) {
+	case CMLCMS_BLEND_TO_ICC:
+		ret = xform_realize_chain(xform);
+		break;
+	case CMLCMS_BLEND_TO_PARAM:
+		ret = init_blend_to_parametric(xform);
+		break;
+	case CMLCMS_ICC_TO_ICC:
+		ret = xform_realize_chain(xform);
+		break;
+	case CMLCMS_ICC_TO_PARAM:
+		break;
+	case CMLCMS_PARAM_TO_ICC:
+		break;
+	case CMLCMS_PARAM_TO_PARAM:
+		ret = init_parametric_to_parametric(xform);
+		break;
+	}
+
+	if (!ret) {
+		err_msg = "creating color transformation failed";
 		goto error;
 	}
 
 	wl_list_insert(&cm->color_transform_list, &xform->link);
-	assert(xform->status != CMLCMS_TRANSFORM_FAILED);
 
 	str = weston_color_transform_string(&xform->base);
 	weston_log_scope_printf(cm->transforms_scope, "  %s", str);
@@ -1630,16 +1925,59 @@ error:
 	return NULL;
 }
 
-static bool
-transform_matches_params(const struct cmlcms_color_transform *xform,
-			 const struct cmlcms_color_transform_search_param *param)
+static void
+cmclms_adjust_recipe(struct cmlcms_color_transform_recipe *adjusted,
+		     const struct cmlcms_color_transform_recipe *recipe,
+		     struct weston_color_manager_lcms *cm)
 {
-	if (xform->search_key.category != param->category)
+	const struct cmlcms_color_profile *in_prof = recipe->input_profile;
+	struct weston_color_profile_params tmp;
+	struct weston_color_profile *replacement;
+	char *errmsg;
+	bool ret;
+
+	cmlcms_color_transform_recipe_copy(adjusted, recipe);
+
+	if (!in_prof)
+		return;
+
+	/*
+	 * The standard sRGB display uses a power-2.2 EOTF. Anything that claims
+	 * to be targeting a display with the sRGB two-piece TF is likely mistaken.
+	 */
+	if (in_prof->type == CMLCMS_PROFILE_TYPE_PARAMS &&
+	    in_prof->params->tf_info->tf == WESTON_TF_SRGB) {
+		tmp = *in_prof->params;
+		tmp.tf_info = weston_color_tf_info_from(cm->base.compositor, WESTON_TF_GAMMA22);
+		ret = cmlcms_get_color_profile_from_params(&cm->base,
+							   &tmp, "override sRGB EOTF",
+							   &replacement, &errmsg);
+		if (ret) {
+			weston_log_scope_printf(cm->transforms_scope,
+						"Replacing profile p%u (%s) with profile p%u (%s)"
+						"for color transformation.\n",
+						in_prof->base.id,
+						in_prof->params->tf_info->desc,
+						replacement->id, tmp.tf_info->desc);
+			unref_cprof(adjusted->input_profile);
+			adjusted->input_profile = to_cmlcms_cprof(replacement);
+		} else {
+			weston_log("Warning: overriding sRGB two-piece TF with power-2.2 failed: %s\n", errmsg);
+			free(errmsg);
+		}
+	}
+}
+
+static bool
+transform_matches_recipe(const struct cmlcms_color_transform *xform,
+			 const struct cmlcms_color_transform_recipe *recipe)
+{
+	if (xform->search_key.category != recipe->category)
 		return false;
 
-	if (xform->search_key.render_intent != param->render_intent ||
-	    xform->search_key.output_profile != param->output_profile ||
-	    xform->search_key.input_profile != param->input_profile)
+	if (xform->search_key.render_intent != recipe->render_intent ||
+	    xform->search_key.output_profile != recipe->output_profile ||
+	    xform->search_key.input_profile != recipe->input_profile)
 		return false;
 
 	return true;
@@ -1647,33 +1985,42 @@ transform_matches_params(const struct cmlcms_color_transform *xform,
 
 struct cmlcms_color_transform *
 cmlcms_color_transform_get(struct weston_color_manager_lcms *cm,
-			   const struct cmlcms_color_transform_search_param *param)
+			   const struct cmlcms_color_transform_recipe *recipe)
 {
-	struct cmlcms_color_transform *xform;
+	struct cmlcms_color_transform_recipe adjusted;
+	struct cmlcms_color_transform *xform = NULL;
+	struct cmlcms_color_transform *it;
 
-	weston_assert_ptr_not_null(cm->base.compositor, param->output_profile);
-	switch (param->category) {
+	weston_assert_ptr_not_null(cm->base.compositor, recipe->output_profile);
+	switch (recipe->category) {
 	case CMLCMS_CATEGORY_BLEND_TO_OUTPUT:
-		weston_assert_ptr_null(cm->base.compositor, param->render_intent);
-		weston_assert_ptr_null(cm->base.compositor, param->input_profile);
+		weston_assert_ptr_null(cm->base.compositor, recipe->render_intent);
+		weston_assert_ptr_null(cm->base.compositor, recipe->input_profile);
 		break;
 	case CMLCMS_CATEGORY_INPUT_TO_OUTPUT:
 	case CMLCMS_CATEGORY_INPUT_TO_BLEND:
-		weston_assert_ptr_not_null(cm->base.compositor, param->render_intent);
-		weston_assert_ptr_not_null(cm->base.compositor, param->input_profile);
+		weston_assert_ptr_not_null(cm->base.compositor, recipe->render_intent);
+		weston_assert_ptr_not_null(cm->base.compositor, recipe->input_profile);
 		break;
 	}
 
-	wl_list_for_each(xform, &cm->color_transform_list, link) {
-		if (transform_matches_params(xform, param)) {
-			weston_color_transform_ref(&xform->base);
-			return xform;
+	cmclms_adjust_recipe(&adjusted, recipe, cm);
+
+	wl_list_for_each(it, &cm->color_transform_list, link) {
+		if (transform_matches_recipe(it, &adjusted)) {
+			weston_color_transform_ref(&it->base);
+			xform = it;
 		}
 	}
 
-	xform = cmlcms_color_transform_create(cm, param);
+	if (!xform)
+		xform = cmlcms_color_transform_create(cm, &adjusted);
+
 	if (!xform)
 		weston_log("color-lcms error: failed to create a color transformation.\n");
+
+	unref_cprof(adjusted.input_profile);
+	unref_cprof(adjusted.output_profile);
 
 	return xform;
 }
