@@ -471,6 +471,9 @@ struct drm_connector {
 
 	/* Holds the properties for the connector */
 	struct drm_property_info props[WDRM_CONNECTOR__COUNT];
+
+	/* mark this connector as being affected by a hot-plug event */
+	bool hotplug_dirty;
 };
 
 enum writeback_screenshot_state {

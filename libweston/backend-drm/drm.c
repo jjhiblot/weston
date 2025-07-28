@@ -3408,52 +3408,72 @@ resources_has_connector(drmModeRes *resources, uint32_t connector_id)
 }
 
 static void
-drm_backend_update_connectors(struct drm_device *device,
-			      struct udev_device *drm_device)
+drm_backend_update_connector(struct drm_device *device,
+			     struct udev_device *drm_device,
+			     uint32_t connector_id)
 {
 	struct drm_backend *b = device->backend;
-	drmModeRes *resources;
 	drmModeConnector *conn;
+	struct drm_head *head;
+	struct drm_writeback *writeback;
+	int ret;
+
+	conn = drmModeGetConnector(device->drm.fd, connector_id);
+	if (!conn)
+		return;
+
+	head = drm_head_find_by_connector(b, device, connector_id);
+	writeback = drm_writeback_find_by_connector(device, connector_id);
+
+	/* Connector can't be owned by both a head and a writeback, so
+	 * one of the searches must fail. */
+	assert(head == NULL || writeback == NULL);
+
+	if (head) {
+		ret = drm_head_update_info(head, conn);
+		if (head->base.device_changed) {
+			drm_head_log_info(head, "updated");
+		}
+
+		/* a no change in weston_head::device_changed but with
+		 * connected status still on, means we got here through a udev
+		 * HOTPLUG event and we further got interrupted by another
+		 * HOTPLUG event.
+		 *
+		 * When this happens mark the connector dirty to allow to
+		 * connector/output to be enabled on a next flip; otherwise we
+		 * reach a point where the kernel had the connector disabled
+		 * but we Weston has it enabled, finishing finally with Weston
+		 * not doing anything to re-enable the output */
+		if (!head->base.device_changed && head->base.connected) {
+			struct weston_output *output = head->base.output;
+
+			drm_debug(b, "\t[CONN:%d] Marked dirty\n", connector_id);
+			head->connector.hotplug_dirty = true;
+			weston_output_schedule_repaint(output);
+		}
+	} else if (writeback) {
+		ret = drm_writeback_update_info(writeback, conn);
+	} else {
+		ret = drm_backend_add_connector(device, conn, drm_device);
+	}
+
+	if (ret < 0)
+		drmModeFreeConnector(conn);
+}
+
+static void
+drm_backend_update_connectors_post_destroy(struct drm_device *device,
+					   drmModeRes *resources)
+{
+	struct drm_backend *b = device->backend;
 	struct weston_head *base, *base_next;
 	struct drm_head *head;
 	struct drm_writeback *writeback, *writeback_next;
 	uint32_t connector_id;
-	int i, ret;
 
-	resources = drmModeGetResources(device->drm.fd);
-	if (!resources) {
-		weston_log("drmModeGetResources failed\n");
+	if (!resources)
 		return;
-	}
-
-	/* collect new connectors that have appeared, e.g. MST */
-	for (i = 0; i < resources->count_connectors; i++) {
-		connector_id = resources->connectors[i];
-
-		conn = drmModeGetConnector(device->drm.fd, connector_id);
-		if (!conn)
-			continue;
-
-		head = drm_head_find_by_connector(b, device, connector_id);
-		writeback = drm_writeback_find_by_connector(device, connector_id);
-
-		/* Connector can't be owned by both a head and a writeback, so
-		 * one of the searches must fail. */
-		assert(head == NULL || writeback == NULL);
-
-		if (head) {
-			ret = drm_head_update_info(head, conn);
-			if (head->base.device_changed)
-				drm_head_log_info(head, "updated");
-		} else if (writeback) {
-			ret = drm_writeback_update_info(writeback, conn);
-		} else {
-			ret = drm_backend_add_connector(device, conn, drm_device);
-		}
-
-		if (ret < 0)
-			drmModeFreeConnector(conn);
-	}
 
 	/* Destroy head objects of connectors (except writeback connectors) that
 	 * have disappeared. */
@@ -3488,6 +3508,28 @@ drm_backend_update_connectors(struct drm_device *device,
 			   connector_id);
 		drm_writeback_destroy(writeback);
 	}
+}
+
+static void
+drm_backend_update_connectors(struct drm_device *device,
+			      struct udev_device *drm_device)
+{
+	drmModeRes *resources;
+	int i;
+
+	/* collect new connectors that have appeared, e.g. MST */
+	resources = drmModeGetResources(device->drm.fd);
+	if (!resources) {
+		weston_log("drmModeGetResources failed\n");
+		return;
+	}
+
+	for (i = 0; i < resources->count_connectors; i++) {
+		uint32_t connector_id = resources->connectors[i];
+		drm_backend_update_connector(device, drm_device, connector_id);
+	}
+
+	drm_backend_update_connectors_post_destroy(device, resources);
 
 	drmModeFreeResources(resources);
 }
@@ -3545,6 +3587,8 @@ udev_event_is_hotplug(struct drm_device *device, struct udev_device *udev_device
 	const char *sysnum;
 	const char *val;
 
+	drm_debug(device->backend, "[udev] HOTPLUG event\n");
+
 	sysnum = udev_device_get_sysnum(udev_device);
 	if (!sysnum || atoi(sysnum) != device->drm.id)
 		return 0;
@@ -3565,6 +3609,8 @@ udev_event_is_conn_prop_change(struct drm_backend *b,
 {
 	const char *val;
 	int id;
+	*connector_id = 0;
+	*property_id = 0;
 
 	val = udev_device_get_property_value(udev_device, "CONNECTOR");
 	if (!val || !safe_strtoint(val, &id))
@@ -3587,23 +3633,47 @@ udev_drm_event(int fd, uint32_t mask, void *data)
 	struct drm_backend *b = data;
 	struct udev_device *event;
 	uint32_t conn_id, prop_id;
-	struct drm_device *device;
+	struct drm_device *device = b->drm;
 
 	event = udev_monitor_receive_device(b->udev_monitor);
 
 	if (udev_event_is_hotplug(b->drm, event)) {
-		if (udev_event_is_conn_prop_change(b, event, &conn_id, &prop_id))
+		udev_event_is_conn_prop_change(b, event, &conn_id, &prop_id);
+
+		if (conn_id > 0 && prop_id > 0) {
 			drm_backend_update_conn_props(b, b->drm, conn_id, prop_id);
-		else
+		} else if (conn_id > 0) {
+			drmModeRes *resources = drmModeGetResources(device->drm.fd);
+			if (!resources) {
+				weston_log("drmModeGetResources failed\n");
+				return 1;
+			}
+			drm_backend_update_connector(b->drm, event, conn_id);
+			drm_backend_update_connectors_post_destroy(device, resources);
+			drmModeFreeResources(resources);
+		} else {
 			drm_backend_update_connectors(b->drm, event);
+		}
 	}
 
 	wl_list_for_each(device, &b->kms_list, link) {
 		if (udev_event_is_hotplug(device, event)) {
-			if (udev_event_is_conn_prop_change(b, event, &conn_id, &prop_id))
+			udev_event_is_conn_prop_change(b, event, &conn_id, &prop_id);
+
+			if (conn_id && prop_id > 0) {
 				drm_backend_update_conn_props(b, device, conn_id, prop_id);
-			else
-				drm_backend_update_connectors(device, event);
+			} else if (conn_id > 0) {
+				drmModeRes *resources = drmModeGetResources(device->drm.fd);
+				if (!resources) {
+					weston_log("drmModeGetResources failed\n");
+					return 1;
+				}
+				drm_backend_update_connector(device, event, conn_id);
+				drm_backend_update_connectors_post_destroy(device, resources);
+				drmModeFreeResources(resources);
+			} else {
+				drm_backend_update_connectors(b->drm, event);
+			}
 		}
 	}
 
