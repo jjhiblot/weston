@@ -869,7 +869,6 @@ vnc_output_disable(struct weston_output *base)
 		return 0;
 
 	nvnc_remove_display(backend->server, output->display);
-	nvnc_display_unref(output->display);
 	nvnc_fb_pool_unref(output->fb_pool);
 
 	switch (renderer->type) {
