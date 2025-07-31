@@ -39,6 +39,7 @@
 #include <pwd.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 #include <xkbcommon/xkbcommon.h>
@@ -51,6 +52,7 @@
 #include "shared/xalloc.h"
 #include "shared/timespec-util.h"
 #include <libweston/libweston.h>
+#include <libweston/linux-dmabuf.h>
 #include <libweston/backend-vnc.h>
 #include <libweston/weston-log.h>
 #include "pixel-formats.h"
@@ -59,6 +61,7 @@
 #include "shared/weston-egl-ext.h"
 
 #define DEFAULT_AXIS_STEP_DISTANCE 10
+#define MAX_NB_VNC_BUFFERS 2
 
 struct vnc_output;
 
@@ -80,6 +83,32 @@ struct vnc_backend {
 	unsigned int formats_count;
 };
 
+
+struct vnc_dmabuf {
+	struct linux_dmabuf_memory *linux_dmabuf_memory;
+	unsigned int size;
+};
+
+struct vnc_memfd {
+	int fd;
+	unsigned int size;
+};
+
+struct vnc_renderbuffer {
+	struct weston_renderbuffer *renderbuffer;
+	struct vnc_output *output;
+	pixman_region32_t damage;
+	void *ptr;
+
+	int refcount;
+	bool in_use;
+	bool use_dmabuf;
+
+
+	struct vnc_memfd *memfd;
+	struct vnc_dmabuf *dmabuf;
+};
+
 struct vnc_output {
 	struct weston_output base;
 	struct weston_plane cursor_plane;
@@ -88,11 +117,14 @@ struct vnc_output {
 	struct wl_event_source *finish_frame_timer;
 	struct nvnc_display *display;
 
-	struct nvnc_fb_pool *fb_pool;
-
 	struct wl_list peers;
 
 	bool resizeable;
+
+	struct wl_list fence_list;
+	const struct pixel_format_info *pixel_format;
+
+	struct vnc_renderbuffer *render_buffers[MAX_NB_VNC_BUFFERS];
 };
 
 struct vnc_peer {
@@ -108,8 +140,28 @@ struct vnc_head {
 	struct weston_head base;
 };
 
+struct vnc_fence_data {
+	struct vnc_output *output;
+	struct vnc_renderbuffer *buffer;
+	int fence_sync_fd;
+	struct wl_event_source *fence_sync_event_source;
+	struct wl_list link;
+};
+
+
+
+static void vnc_renderbuffer_unref(struct vnc_renderbuffer *buffer);
+static void vnc_renderbuffer_ref(struct vnc_renderbuffer *buffer);
+
 static void
 vnc_output_destroy(struct weston_output *base);
+
+static inline struct vnc_backend *
+to_vnc_backend(struct weston_backend *base)
+{
+	return container_of(base, struct vnc_backend, base);
+}
+
 
 static inline struct vnc_output *
 to_vnc_output(struct weston_output *base)
@@ -631,121 +683,6 @@ vnc_region32_to_region16(pixman_region16_t *dst, pixman_region32_t *src)
 }
 
 static void
-vnc_log_scope_print_region(struct weston_log_scope *log, pixman_region32_t *region)
-{
-	struct pixman_box32 *rects;
-	int n_rects = 0;
-	int i;
-
-	rects = pixman_region32_rectangles(region, &n_rects);
-	if (!n_rects) {
-		weston_log_scope_printf(log, " empty");
-		return;
-	}
-
-	for (i = 0; i < n_rects; i++) {
-		int width = rects[i].x2 - rects[i].x1;
-		int height = rects[i].y2 - rects[i].y1;
-
-		weston_log_scope_printf(log, " %dx%d(%d,%d)", width, height,
-					rects[i].x1, rects[i].y1);
-	}
-}
-
-static void
-vnc_log_damage(struct vnc_backend *backend, pixman_region32_t *buffer_damage,
-	       pixman_region32_t *update_damage)
-{
-	char timestr[128];
-
-	if (!weston_log_scope_is_enabled(backend->debug))
-		return;
-
-	weston_log_scope_timestamp(backend->debug, timestr, sizeof timestr);
-
-	weston_log_scope_printf(backend->debug, "%s buffer damage:", timestr);
-	vnc_log_scope_print_region(backend->debug, buffer_damage);
-	weston_log_scope_printf(backend->debug, "\n");
-
-	weston_log_scope_printf(backend->debug, "%s update damage:", timestr);
-	vnc_log_scope_print_region(backend->debug, update_damage);
-	weston_log_scope_printf(backend->debug, "\n\n");
-}
-
-static void
-vnc_update_buffer(struct nvnc_display *display, struct pixman_region32 *damage)
-{
-	struct nvnc *server = nvnc_display_get_server(display);
-	struct vnc_backend *backend = nvnc_get_userdata(server);
-	struct vnc_output *output = backend->output;
-	struct weston_compositor *ec = output->base.compositor;
-	struct weston_renderbuffer *renderbuffer;
-	pixman_region32_t local_damage;
-	pixman_region16_t nvnc_damage;
-	struct nvnc_fb *fb;
-
-	fb = nvnc_fb_pool_acquire(output->fb_pool);
-	assert(fb);
-
-	renderbuffer = nvnc_get_userdata(fb);
-	if (!renderbuffer) {
-		const struct pixel_format_info *pfmt;
-
-		pfmt = pixel_format_get_info(DRM_FORMAT_XRGB8888);
-
-		switch (ec->renderer->type) {
-		case WESTON_RENDERER_PIXMAN: {
-			const struct pixman_renderer_interface *pixman;
-
-			pixman = ec->renderer->pixman;
-
-			renderbuffer =
-				pixman->create_image_from_ptr(&output->base, pfmt,
-							      output->base.width,
-							      output->base.height,
-							      nvnc_fb_get_addr(fb),
-							      output->base.width * 4);
-			break;
-		}
-		case WESTON_RENDERER_GL: {
-			renderbuffer =
-				ec->renderer->gl->create_fbo(&output->base, pfmt,
-							     output->base.width,
-							     output->base.height,
-							     nvnc_fb_get_addr(fb));
-			break;
-		}
-		default:
-			unreachable("cannot have auto renderer at runtime");
-		}
-
-		/* This is a new buffer, so the whole surface is damaged. */
-		pixman_region32_copy(&renderbuffer->damage,
-				     &output->base.region);
-
-		nvnc_set_userdata(fb, renderbuffer,
-				  (nvnc_cleanup_fn)weston_renderbuffer_unref);
-	}
-
-	vnc_log_damage(backend, &renderbuffer->damage, damage);
-
-	ec->renderer->repaint_output(&output->base, damage, renderbuffer);
-
-	/* Convert to local coordinates */
-	pixman_region32_init(&local_damage);
-	weston_region_global_to_output(&local_damage, &output->base, damage);
-
-	/* Convert to 16-bit */
-	pixman_region_init(&nvnc_damage);
-	vnc_region32_to_region16(&nvnc_damage, &local_damage);
-
-	nvnc_display_feed_buffer(output->display, fb, &nvnc_damage);
-	nvnc_fb_unref(fb);
-	pixman_region32_fini(&local_damage);
-	pixman_region_fini(&nvnc_damage);
-}
-
-static void
 vnc_new_client(struct nvnc_client *client)
 {
 	struct nvnc *server = nvnc_client_get_server(client);
@@ -842,11 +779,6 @@ vnc_output_enable(struct weston_output *base)
 							     finish_frame_handler,
 							     output);
 
-	output->fb_pool = nvnc_fb_pool_new(output->base.width,
-					   output->base.height,
-					   backend->formats[0]->format,
-					   output->base.width);
-
 	output->display = nvnc_display_new(0, 0);
 
 	nvnc_add_display(backend->server, output->display);
@@ -868,8 +800,15 @@ vnc_output_disable(struct weston_output *base)
 	if (!output->base.enabled)
 		return 0;
 
+
+	for (uint32_t i = 0; i < ARRAY_LENGTH(output->render_buffers); i++) {
+		struct vnc_renderbuffer *buffer = output->render_buffers[i];
+		if (!buffer)
+			continue;
+		vnc_renderbuffer_unref(buffer);
+	}
+
 	nvnc_remove_display(backend->server, output->display);
-	nvnc_fb_pool_unref(output->fb_pool);
 
 	switch (renderer->type) {
 	case WESTON_RENDERER_PIXMAN:
@@ -922,6 +861,8 @@ vnc_create_output(struct weston_backend *backend, const char *name)
 	output->base.attach_head = NULL;
 
 	output->backend = b;
+	output->pixel_format = b->formats[0];
+	wl_list_init(&output->fence_list);
 
 	weston_compositor_add_pending_output(&output->base, b->compositor);
 
@@ -994,28 +935,421 @@ vnc_output_start_repaint_loop(struct weston_output *output)
 	return 0;
 }
 
+static struct weston_renderbuffer *
+vnc_output_stream_add_buffer_pixman(struct vnc_output *output,
+					 struct vnc_renderbuffer *buffer)
+{
+	struct weston_compositor *ec = output->base.compositor;
+	const struct weston_renderer *renderer = ec->renderer;
+	const struct pixel_format_info *format;
+	unsigned int width;
+	unsigned int height;
+	unsigned int stride;
+	void *ptr;
+
+	format = output->pixel_format;
+	width = output->base.width;
+	height = output->base.height;
+	stride = width * format->bpp / 8;
+	ptr = buffer->ptr;
+
+	return renderer->pixman->create_image_from_ptr(&output->base,
+						       format, width, height,
+						       ptr, stride);
+}
+
+static struct weston_renderbuffer *
+vnc_output_stream_add_buffer_gl(struct vnc_output *output,
+				     struct vnc_renderbuffer *buffer)
+{
+	struct weston_compositor *ec = output->base.compositor;
+	const struct weston_renderer *renderer = ec->renderer;
+	const struct pixel_format_info *format;
+	unsigned int width;
+	unsigned int height;
+	void *ptr;
+	struct vnc_dmabuf *dmabuf = buffer->dmabuf;
+
+	if (dmabuf)
+		return renderer->create_renderbuffer_dmabuf(&output->base,
+							    dmabuf->linux_dmabuf_memory);
+
+	format = output->pixel_format;
+	width = output->base.width;
+	height = output->base.height;
+	ptr = buffer->ptr;
+
+	return renderer->gl->create_fbo(&output->base,
+					format, width, height, ptr);
+}
+static struct vnc_dmabuf *
+vnc_output_create_dmabuf(struct vnc_output *output)
+{
+	struct vnc_backend *b = output->backend;
+	struct weston_renderer *renderer = b->compositor->renderer;
+	struct linux_dmabuf_memory *linux_dmabuf_memory;
+	struct vnc_dmabuf *dmabuf;
+	const struct pixel_format_info *format;
+	unsigned int width;
+	unsigned int height;
+	uint64_t modifier[] = { DRM_FORMAT_MOD_LINEAR };
+
+	format = output->pixel_format;
+	width = output->base.width;
+	height = output->base.height;
+
+	linux_dmabuf_memory = renderer->dmabuf_alloc(renderer, width, height,
+						     format->format,
+						     modifier,
+						     ARRAY_LENGTH(modifier));
+	if (!linux_dmabuf_memory) {
+		weston_log("Failed to allocate DMABUF (%ux%u %s)\n",
+			   width, height, format->drm_format_name);
+		return NULL;
+	}
+
+	dmabuf = xzalloc(sizeof(*dmabuf));
+	dmabuf->linux_dmabuf_memory = linux_dmabuf_memory;
+	dmabuf->size = linux_dmabuf_memory->attributes->stride[0] * height;
+
+	return dmabuf;
+}
+
+static void
+vnc_destroy_dmabuf(struct vnc_output *output,
+			struct vnc_dmabuf *dmabuf)
+{
+	free(dmabuf);
+}
+
+static struct vnc_memfd *
+vnc_output_create_memfd(struct vnc_output *output)
+{
+	struct vnc_memfd *memfd;
+	const struct pixel_format_info *format;
+	unsigned int width;
+	unsigned int height;
+	unsigned int stride;
+	size_t size;
+	int fd;
+
+	memfd = xzalloc(sizeof *memfd);
+
+	format = output->pixel_format;
+	width = output->base.width;
+	height = output->base.height;
+	stride = width * format->bpp / 8;
+	size = height * stride;
+
+	fd = memfd_create("weston-vnc", MFD_CLOEXEC);
+	if (fd == -1)
+		return NULL;
+	if (ftruncate(fd, size) == -1)
+		return NULL;
+
+	memfd->fd = fd;
+	memfd->size = size;
+
+	return memfd;
+}
+
+static void
+vnc_destroy_memfd(struct vnc_output *output,
+			struct vnc_memfd *memfd)
+{
+	close(memfd->fd);
+	free(memfd);
+}
+
+static void
+vnc_output_setup_memfd(struct vnc_output *output,
+			    struct vnc_renderbuffer *buffer,
+			    struct vnc_memfd *memfd)
+{
+	void *ptr = mmap(NULL, memfd->size,
+			 PROT_READ|PROT_WRITE, MAP_SHARED,
+			 memfd->fd, 0);
+
+	buffer->ptr = (ptr != MAP_FAILED) ? ptr : NULL;
+}
+
+static void
+vnc_output_setup_dmabuf(struct vnc_output *output,
+			     struct vnc_renderbuffer *buffer)
+{
+	struct vnc_dmabuf *dmabuf = buffer->dmabuf;
+
+	void *ptr = mmap(NULL, dmabuf->size,
+		PROT_READ, MAP_SHARED,
+		dmabuf->linux_dmabuf_memory->attributes->fd[0], 0);
+
+	buffer->ptr = (ptr != MAP_FAILED) ? ptr : NULL;
+}
+
+static void
+vnc_output_stream_add_buffer(struct vnc_output *output,
+			struct vnc_renderbuffer *buffer, bool use_dmabuf)
+{
+	struct weston_renderer *renderer = output->base.compositor->renderer;
+
+	if (renderer->type != WESTON_RENDERER_GL) {
+		/* no need to use dmabuf when no using GL rendering */
+		use_dmabuf = false;
+	}
+
+	buffer->use_dmabuf = use_dmabuf;
+	buffer->in_use = false;
+
+	if (use_dmabuf) {
+		struct vnc_dmabuf *dmabuf;
+
+		dmabuf = vnc_output_create_dmabuf(output);
+		if (!dmabuf) {
+			weston_log("vnc: failed to allocate DMABUF buffer. reverting to MemFd");
+			use_dmabuf = false;
+		} else {
+			buffer->dmabuf = dmabuf;
+		}
+	}
+	if (!use_dmabuf) {
+		struct vnc_memfd *memfd;
+
+		memfd = vnc_output_create_memfd(output);
+		if (!memfd) {
+			weston_log("vnc: failed to allocate MemFd buffer");
+			return;
+		}
+		vnc_output_setup_memfd(output, buffer, memfd);
+		buffer->memfd = memfd;
+	}
+
+	switch (renderer->type) {
+	case WESTON_RENDERER_PIXMAN:
+		buffer->renderbuffer = vnc_output_stream_add_buffer_pixman(output, buffer);
+		break;
+	case WESTON_RENDERER_GL:
+		buffer->renderbuffer = vnc_output_stream_add_buffer_gl(output, buffer);
+		break;
+	default:
+		unreachable("Valid renderer should have been selected");
+	}
+}
+
+static void
+vnc_output_stream_remove_buffer(struct vnc_output *output, struct vnc_renderbuffer *buffer)
+{
+	struct vnc_fence_data *fence_data;
+
+	if (buffer->dmabuf) {
+		struct weston_compositor *ec = output->base.compositor;
+		const struct weston_renderer *renderer = ec->renderer;
+
+		if (buffer->ptr) {
+			void *ptr = buffer->ptr;
+			buffer->ptr = NULL;
+			munmap(ptr, buffer->dmabuf->size);
+		}
+
+		renderer->remove_renderbuffer_dmabuf(&output->base,
+						     buffer->renderbuffer);
+		vnc_destroy_dmabuf(output, buffer->dmabuf);
+	}
+	if (buffer->memfd) {
+		munmap(buffer->ptr, buffer->memfd->size);
+		vnc_destroy_memfd(output, buffer->memfd);
+	}
+
+	pixman_region32_fini(&buffer->damage);
+
+	if (buffer->renderbuffer)
+		weston_renderbuffer_unref(buffer->renderbuffer);
+	wl_list_for_each(fence_data, &output->fence_list, link) {
+		if (fence_data->buffer == buffer)
+			fence_data->buffer = NULL;
+	}
+}
+
+static void
+vnc_renderbuffer_destroy(struct vnc_renderbuffer *buffer)
+{
+	vnc_output_stream_remove_buffer(buffer->output, buffer);
+	free(buffer);
+}
+
+static void vnc_renderbuffer_unref(struct vnc_renderbuffer *buffer)
+{
+	buffer->refcount--;
+	if (buffer->refcount == 0) {
+		vnc_renderbuffer_destroy(buffer);
+	}
+}
+
+static void vnc_renderbuffer_ref(struct vnc_renderbuffer *buffer)
+{
+	buffer->refcount++;
+}
+
+static void on_fb_release(struct nvnc_fb* fb, void* context)
+{
+	struct vnc_renderbuffer *rbuffer = context;
+	if (rbuffer->use_dmabuf && rbuffer->ptr) {
+		munmap(rbuffer->ptr, rbuffer->dmabuf->size);
+		rbuffer->ptr = NULL;
+	}
+	rbuffer->in_use = false;
+}
+
+static void vnc_submit_buffer(struct vnc_output *output, struct vnc_renderbuffer *rbuffer)
+{
+	struct nvnc_fb *fb;
+	pixman_region16_t nvnc_damage;
+	int stride;
+
+	if (!rbuffer->ptr) {
+		rbuffer->in_use = false;
+		return;
+	}
+	if (rbuffer->use_dmabuf)
+		stride = rbuffer->dmabuf->linux_dmabuf_memory->attributes->stride[0] / 4;
+	else
+		stride = output->base.width;
+
+	pixman_region_init(&nvnc_damage);
+	vnc_region32_to_region16(&nvnc_damage, &rbuffer->damage);
+
+	fb = nvnc_fb_from_buffer(rbuffer->ptr, output->base.width, output->base.height,
+		output->pixel_format->format, stride);
+	nvnc_fb_set_release_fn(fb, on_fb_release, rbuffer);
+
+	nvnc_display_feed_buffer(output->display, fb, &nvnc_damage);
+
+	pixman_region_fini(&nvnc_damage);
+}
+
+static int
+vnc_output_fence_sync_handler(int fd, uint32_t mask, void *data)
+{
+	struct vnc_fence_data *fence_data = data;
+
+	if (fence_data->buffer)
+		vnc_submit_buffer(fence_data->output, fence_data->buffer);
+
+	wl_event_source_remove(fence_data->fence_sync_event_source);
+	close(fence_data->fence_sync_fd);
+	wl_list_remove(&fence_data->link);
+	free(fence_data);
+
+	return 0;
+}
+
+static int
+vnc_schedule_submit_buffer(struct vnc_output *output,
+				struct vnc_renderbuffer *buffer)
+{
+	struct weston_compositor *ec = output->base.compositor;
+	struct weston_renderer *renderer = ec->renderer;
+	struct vnc_fence_data *fence_data;
+	struct wl_event_loop *loop;
+	int fence_sync_fd;
+
+	fence_sync_fd = renderer->gl->create_fence_fd(&output->base);
+	if (fence_sync_fd == -1)
+		return -1;
+
+	fence_data = zalloc(sizeof *fence_data);
+	if (!fence_data) {
+		close(fence_sync_fd);
+		return -1;
+	}
+	wl_list_insert(&output->fence_list, &fence_data->link);
+
+	loop = wl_display_get_event_loop(output->backend->compositor->wl_display);
+
+	fence_data->output = output;
+	fence_data->buffer = buffer;
+	fence_data->fence_sync_fd = fence_sync_fd;
+	fence_data->fence_sync_event_source =
+		wl_event_loop_add_fd(loop, fence_data->fence_sync_fd,
+				     WL_EVENT_READABLE,
+				     vnc_output_fence_sync_handler,
+				     fence_data);
+
+	return 0;
+}
+
 static int
 vnc_output_repaint(struct weston_output *base)
 {
 	struct vnc_output *output = to_vnc_output(base);
 	struct vnc_backend *backend = output->backend;
+	struct weston_compositor *ec = output->base.compositor;
 	pixman_region32_t damage;
+	struct vnc_renderbuffer *rbuffer = NULL;
+	bool submit_scheduled = false;
+	bool need_full_output = false;
 
 	assert(output);
 
 	if (wl_list_empty(&output->peers))
 		weston_output_power_off(base);
 
+	for (uint32_t i = 0; i < ARRAY_LENGTH(output->render_buffers); i++) {
+		
+		if (output->render_buffers[i] && output->render_buffers[i]->in_use) {
+			continue;
+		}
+		if (!output->render_buffers[i]) {
+			struct vnc_renderbuffer *buffer = xzalloc(sizeof(*buffer));
+			vnc_output_stream_add_buffer(output, buffer, true);
+			pixman_region32_init(&buffer->damage);
+			buffer->output = output;
+			output->render_buffers[i] = buffer;
+			vnc_renderbuffer_ref(buffer);
+
+			need_full_output = true;
+		}
+		rbuffer = output->render_buffers[i];
+		rbuffer->in_use = true;	
+		break;
+	}
+
 	vnc_output_update_cursor(output);
 
 	pixman_region32_init(&damage);
 
-	weston_output_flush_damage_for_primary_plane(base, &damage);
-
-	if (pixman_region32_not_empty(&damage)) {
-		vnc_update_buffer(output->display, &damage);
+	if (!rbuffer) {
+		goto out;
 	}
 
+	weston_output_flush_damage_for_primary_plane(base, &damage);
+
+	if (need_full_output)
+		pixman_region32_copy(&damage, &output->base.region);
+
+	if (!pixman_region32_not_empty(&damage)) {
+		rbuffer->in_use = false;
+		goto out;
+	}
+
+	if (rbuffer->renderbuffer)
+		ec->renderer->repaint_output(&output->base, &damage, rbuffer->renderbuffer);
+	else {
+		output->base.full_repaint_needed = true;
+		rbuffer->in_use = false;
+		goto out;
+	}
+
+	weston_region_global_to_output(&rbuffer->damage, &output->base, &damage);
+
+	if (rbuffer->use_dmabuf) {
+		vnc_output_setup_dmabuf(output, rbuffer);
+		if (vnc_schedule_submit_buffer(output, rbuffer) == 0)
+			submit_scheduled = true;
+	}
+	if (!submit_scheduled)
+		vnc_submit_buffer(output, rbuffer);
+
+out:
 	pixman_region32_fini(&damage);
 
 	/*
@@ -1072,11 +1406,14 @@ vnc_switch_mode(struct weston_output *base, struct weston_mode *target_mode)
 	fb_size.width = target_mode->width;
 	fb_size.height = target_mode->height;
 
-	weston_renderer_resize_output(base, &fb_size, NULL);
+	for (uint32_t i = 0; i < ARRAY_LENGTH(output->render_buffers); i++) {
+		struct vnc_renderbuffer *buffer = output->render_buffers[i];
+		if (!buffer)
+			continue;
+		vnc_renderbuffer_unref(buffer);
+	}
 
-	nvnc_fb_pool_resize(output->fb_pool, target_mode->width,
-			    target_mode->height, DRM_FORMAT_XRGB8888,
-			    target_mode->width);
+	weston_renderer_resize_output(base, &fb_size, NULL);
 
 	return 0;
 }
