@@ -1763,6 +1763,7 @@ wet_config_find_head_to_mirror(struct weston_output *output,
 	struct weston_config_section *section = NULL;
 
 	do {
+		enum weston_compositor_backend backend_type;
 		char *mof_name = NULL;
 		char *remote_output_name = NULL;
 
@@ -1787,6 +1788,15 @@ wet_config_find_head_to_mirror(struct weston_output *output,
 
 		free(mof_name);
 		free(remote_output_name);
+
+		backend_type = weston_get_backend_type(head->backend);
+		if (backend_type != WESTON_BACKEND_RDP &&
+			backend_type != WESTON_BACKEND_VNC &&
+			backend_type != WESTON_BACKEND_PIPEWIRE) {
+			/* we care only about simple heads here, not drm.*/
+			head = NULL;
+			continue;
+		}
 	} while (!head);
 
 	return head;
@@ -1995,12 +2005,45 @@ weston_output_lazy_align(struct weston_output *output)
 
 	/* Put this output to the right of the most recently enabled output */
 	c = output->compositor;
+	if (output->mirror_of) {
+		output->pos.c = output->mirror_of->pos.c;
+		return;
+	}
+
 	if (!wl_list_empty(&c->output_list)) {
-		peer = container_of(c->output_list.prev,
-				    struct weston_output, link);
-		next_x = peer->pos.c.x + peer->width;
+		wl_list_for_each(peer, &c->output_list, link) {
+			if (peer == output) {
+				break;
+			}
+			if (!peer->mirror_of)
+				next_x += peer->width;
+		}
 	}
 	output->pos.c = weston_coord(next_x, 0);
+}
+
+static void
+weston_output_lazy_realign_all(struct weston_compositor *c)
+{
+	struct weston_output *peer;
+	int next_x = 0;
+
+	if (!wl_list_empty(&c->output_list)) {
+		wl_list_for_each(peer, &c->output_list, link) {
+			if (!peer->mirror_of) {
+				struct weston_coord_global pos = peer->pos;
+				pos.c.x = next_x;
+				next_x += peer->width;
+				weston_output_set_position(peer, pos);
+			}
+		}
+		wl_list_for_each(peer, &c->output_list, link) {
+			if (peer->mirror_of) {
+				peer->pos.c.x = peer->mirror_of->pos.c.x + 1;
+				weston_output_set_position(peer, peer->mirror_of->pos);
+			}
+		}
+	}
 }
 
 static void
@@ -2521,6 +2564,11 @@ wet_output_handle_destroy(struct wl_listener *listener, void *data)
 		simple_head_disable(head);
 	}
 
+	struct weston_output *tmp, *o;
+	wl_list_for_each_safe(o, tmp, &wet->compositor->output_list, link) {
+		if (o->mirror_of == output->output)
+			o->mirror_of = NULL;
+	}
 
 	output->output = NULL;
 	wl_list_remove(&output->output_destroy_listener.link);
@@ -3003,6 +3051,54 @@ drm_head_disable(struct weston_head *head)
 		wet_output_destroy(output);
 }
 
+static void wet_update_drm_mirrors(struct wet_compositor *wet, struct wet_backend * wb_drm)
+{
+	bool at_leat_one_mirrror_found = false;
+	struct weston_head *head = NULL;
+
+	while ((head = wet_backend_iterate_heads(wet, wb_drm, head))) {
+		struct weston_config_section *section;
+		struct weston_head *mirrored_head;
+		struct weston_output *mirrored;
+		char *mirror_of_key = NULL;
+
+		/* output not created yet ? */
+		if (!head->output) {
+			continue;
+		}
+
+		section = weston_config_get_section(wet->config, "output", "name", head->name);
+		weston_config_section_get_string(section, "mirror-of", &mirror_of_key, NULL);
+		if (!mirror_of_key) {
+			/* The head is not designated as a mirror. */
+			continue;
+		}
+
+		mirrored_head = wet_head_find_by_name(wet, mirror_of_key);
+		free(mirror_of_key);
+		if (!mirrored_head || !mirrored_head->output) {
+			/* The mirrored output doesn't exist yet. */
+			continue;
+		}
+
+		mirrored = mirrored_head->output;
+		head->output->mirror_of = mirrored;
+		head->output->width = mirrored->width;
+		head->output->height = mirrored->height;
+		head->output->stretch_y = (float) head->output->current_mode->height / mirrored->height;
+		head->output->stretch_x = (float) head->output->current_mode->width / mirrored->width;
+		at_leat_one_mirrror_found = true;
+	}
+
+	/* When at least a mirror is present, we need to re-align all the outputs.
+	 * The rational is that there may be holes left in the logical arrangement
+	 * of the ouputs when a mirror finallys find the output which it is supposed
+	 * to mirror.
+	 */
+	if (at_leat_one_mirrror_found) {
+		weston_output_lazy_realign_all(wet->compositor);
+	}
+}
 static void
 drm_heads_changed(struct wl_listener *listener, void *arg)
 {
@@ -3039,6 +3135,8 @@ drm_heads_changed(struct wl_listener *listener, void *arg)
 
 	if (drm_process_layoutputs(wet) < 0)
 		wet->init_failed = true;
+
+	wet_update_drm_mirrors(wet, wb);
 }
 
 static int
