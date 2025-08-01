@@ -264,6 +264,17 @@ enum gl_bgra8_texture_support {
 	BGRA8_TEXTURE_SUPPORT_NONE,
 };
 
+enum gl_shader_color_coefficients {
+	SHADER_COLOR_COEFFICIENTS_BT601 = 0,
+	SHADER_COLOR_COEFFICIENTS_BT709,
+	SHADER_COLOR_COEFFICIENTS_BT2020,
+};
+
+enum gl_shader_color_range {
+	SHADER_COLOR_RANGE_FULL = 0,
+	SHADER_COLOR_RANGE_LIMITED,
+};
+
 struct gl_extension_table {
 	const char *str;
 	size_t len;
@@ -292,11 +303,14 @@ struct gl_shader_requirements
 	unsigned color_mapping:2; /* enum gl_shader_color_mapping */
 	unsigned color_post_curve:3; /* enum gl_shader_color_curve */
 
+	unsigned color_coefficients:2; /* enum gl_shader_color_coefficients */
+	unsigned color_range:1; /* enum gl_shader_color_range */
+
 	/*
 	 * The total size of all bitfields plus pad_bits_ must fill up exactly
 	 * how many bytes the compiler allocates for them together.
 	 */
-	unsigned pad_bits_:16;
+	unsigned pad_bits_:13;
 };
 static_assert(sizeof(struct gl_shader_requirements) ==
 	      4 /* total bitfield size in bytes */,

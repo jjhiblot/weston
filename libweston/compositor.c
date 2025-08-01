@@ -83,6 +83,7 @@
 #include "libweston-internal.h"
 #include "color.h"
 #include "color-management.h"
+#include "color-representation.h"
 #include "id-number-allocator.h"
 #include "output-capture.h"
 #include "pixman-renderer.h"
@@ -904,6 +905,9 @@ weston_surface_state_init(struct weston_surface *surface,
 
 	state->color_profile = NULL;
 	state->render_intent = NULL;
+
+	state->color_representation.coefficients = WESTON_COLOR_COEFFICIENTS_INVALID;
+	state->color_representation.range = WESTON_COLOR_RANGE_INVALID;
 }
 
 static void
@@ -1056,6 +1060,9 @@ weston_surface_create(struct weston_compositor *compositor)
 	 * define these values using the CM&HDR protocol extension. */
 	surface->color_profile = NULL;
 	surface->render_intent = NULL;
+
+	surface->color_representation.coefficients = WESTON_COLOR_COEFFICIENTS_INVALID;
+	surface->color_representation.range = WESTON_COLOR_RANGE_INVALID;
 
 	/* Also part of the CM&HDR protocol extension implementation. */
 	weston_surface_update_preferred_color_profile(surface);
@@ -2824,6 +2831,11 @@ destroy_surface(struct wl_resource *resource)
 
 	if (surface->synchronization_resource) {
 		wl_resource_set_user_data(surface->synchronization_resource,
+					  NULL);
+	}
+
+	if (surface->color_representation_resource) {
+		wl_resource_set_user_data(surface->color_representation_resource,
 					  NULL);
 	}
 
@@ -4942,6 +4954,11 @@ weston_surface_commit_state(struct weston_surface *surface,
 	/* wp_viewport.set_destination */
 	surface->buffer_viewport = state->buffer_viewport;
 
+	/* wp_color_representation_v1.set_alpha_mode */
+	/* wp_color_representation_v1.set_coefficients_and_range */
+	/* wp_color_representation_v1.set_chroma_location */
+	surface->color_representation = state->color_representation;
+
 	/* wl_surface.attach */
 	if (status & WESTON_SURFACE_DIRTY_BUFFER) {
 		/* zwp_surface_synchronization_v1.set_acquire_fence */
@@ -5142,6 +5159,9 @@ surface_commit(struct wl_client *client, struct wl_resource *resource)
 			wl_resource_get_id(resource));
 		return;
 	}
+
+	if (!weston_surface_check_pending_color_representation_valid(surface))
+		return;
 
 	if (sub) {
 		status = weston_subsurface_commit(sub);
@@ -5415,6 +5435,8 @@ weston_subsurface_commit_to_cache(struct weston_subsurface *sub)
 		surface->pending.buffer_viewport.buffer;
 	sub->cached.buffer_viewport.surface =
 		surface->pending.buffer_viewport.surface;
+
+	sub->cached.color_representation = surface->pending.color_representation;
 
 	weston_surface_state_set_buffer(&surface->pending, NULL);
 
@@ -10085,6 +10107,9 @@ weston_compositor_backends_loaded(struct weston_compositor *compositor)
 		 */
 		return -1;
 	}
+
+	if (weston_compositor_enable_color_representation_protocol(compositor) < 0)
+		return -1;
 
 	return 0;
 }

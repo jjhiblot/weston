@@ -54,6 +54,15 @@
 #define SHADER_COLOR_MAPPING_3DLUT 1
 #define SHADER_COLOR_MAPPING_MATRIX 2
 
+/* enum gl_shader_color_coefficients */
+#define SHADER_COLOR_COEFFICIENTS_BT601 0
+#define SHADER_COLOR_COEFFICIENTS_BT709 1
+#define SHADER_COLOR_COEFFICIENTS_BT2020 2
+
+/* enum gl_shader_color_range */
+#define SHADER_COLOR_RANGE_FULL 0
+#define SHADER_COLOR_RANGE_LIMITED 1
+
 #if DEF_VARIANT == SHADER_VARIANT_EXTERNAL
 #extension GL_OES_EGL_image_external : require
 #endif
@@ -78,6 +87,8 @@ compile_const int c_variant = DEF_VARIANT;
 compile_const int c_color_pre_curve = DEF_COLOR_PRE_CURVE;
 compile_const int c_color_mapping = DEF_COLOR_MAPPING;
 compile_const int c_color_post_curve = DEF_COLOR_POST_CURVE;
+compile_const int c_color_coefficients = DEF_COLOR_COEFFICIENTS;
+compile_const int c_color_range = DEF_COLOR_RANGE;
 
 compile_const bool c_input_is_premult = DEF_INPUT_IS_PREMULT;
 compile_const bool c_tint = DEF_TINT;
@@ -93,22 +104,53 @@ yuva2rgba(vec4 yuva)
 	vec4 color_out;
 	float Y, su, sv;
 
-	/* ITU-R BT.601 & BT.709 quantization (limited range) */
-
-	Y = 255.0/219.0 * (yuva.x - 16.0/255.0);
-
-	/* Remove offset 128/255, but the 255/224 multiplier comes later */
+	/* Remove offset 128/255 */
 	su = yuva.y - 128.0/255.0;
 	sv = yuva.z - 128.0/255.0;
 
 	/*
-	 * ITU-R BT.709 encoding coefficients (inverse), with the
-	 * 255/224 limited range multiplier already included in the
-	 * factors for su (Cb) and sv (Cr).
+	 * Encoding coefficients (inverse), with the 255/224 limited range
+	 * multiplier already included in the factors for su (Cb) and sv (Cr).
 	 */
-	color_out.r = Y                   + 1.79274107 * sv;
-	color_out.g = Y - 0.21324861 * su - 0.53290933 * sv;
-	color_out.b = Y + 2.11240179 * su;
+	if (c_color_range == SHADER_COLOR_RANGE_LIMITED) {
+		Y = 255.0/219.0 * (yuva.x - 16.0/255.0);
+
+		if (c_color_coefficients == SHADER_COLOR_COEFFICIENTS_BT601) {
+			color_out.r = Y                   + 1.59602678 * sv;
+			color_out.g = Y - 0.39176229 * su - 0.81296764 * sv;
+			color_out.b = Y + 2.01723214 * su;
+		} else if (c_color_coefficients == SHADER_COLOR_COEFFICIENTS_BT709) {
+			color_out.r = Y                   + 1.79274107 * sv;
+			color_out.g = Y - 0.21324861 * su - 0.53290933 * sv;
+			color_out.b = Y + 2.11240179 * su;
+		} else if (c_color_coefficients == SHADER_COLOR_COEFFICIENTS_BT2020) {
+			color_out.r = Y                   + 1.67878795 * sv;
+			color_out.g = Y - 0.18732610 * su - 0.65046843 * sv;
+			color_out.b = Y + 2.14177232 * su;
+		} else {
+			return vec4(1.0, 0.3, 1.0, 1.0);
+		}
+	} else if (c_color_range == SHADER_COLOR_RANGE_FULL) {
+		Y = yuva.x;
+
+		if (c_color_coefficients == SHADER_COLOR_COEFFICIENTS_BT601) {
+			color_out.r = Y                   + 1.402      * sv;
+			color_out.g = Y - 0.34413629 * su - 0.71413629 * sv;
+			color_out.b = Y + 1.772      * su;
+		} else if (c_color_coefficients == SHADER_COLOR_COEFFICIENTS_BT709) {
+			color_out.r = Y                   + 1.5748     * sv;
+			color_out.g = Y - 0.18732427 * su - 0.46812427 * sv;
+			color_out.b = Y + 1.8556     * su;
+		} else if (c_color_coefficients == SHADER_COLOR_COEFFICIENTS_BT2020) {
+			color_out.r = Y                   + 1.4747     * sv;
+			color_out.g = Y - 0.16455313 * su - 0.57139187 * sv;
+			color_out.b = Y + 1.8814     * su;
+		} else {
+			return vec4(1.0, 0.3, 1.0, 1.0);
+		}
+	} else {
+		return vec4(1.0, 0.3, 1.0, 1.0);
+	}
 
 	color_out.a = yuva.w;
 

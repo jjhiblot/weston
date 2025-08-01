@@ -157,6 +157,33 @@ gl_shader_color_mapping_to_string(enum gl_shader_color_mapping kind)
 	return "!?!?"; /* never reached */
 }
 
+static const char *
+gl_shader_color_coefficients_to_string(enum gl_shader_color_coefficients kind)
+{
+	switch (kind) {
+#define CASERET(x) case x: return #x;
+	CASERET(SHADER_COLOR_COEFFICIENTS_BT601)
+	CASERET(SHADER_COLOR_COEFFICIENTS_BT709)
+	CASERET(SHADER_COLOR_COEFFICIENTS_BT2020)
+#undef CASERET
+	}
+
+	return "!?!?"; /* never reached */
+}
+
+static const char *
+gl_shader_color_range_to_string(enum gl_shader_color_range kind)
+{
+	switch (kind) {
+#define CASERET(x) case x: return #x;
+	CASERET(SHADER_COLOR_RANGE_FULL)
+	CASERET(SHADER_COLOR_RANGE_LIMITED)
+#undef CASERET
+	}
+
+	return "!?!?"; /* never reached */
+}
+
 static void
 dump_program_with_line_numbers(int count, const char **sources)
 {
@@ -266,6 +293,8 @@ create_fragment_shader_config_string(const struct gl_shader_requirements *req)
 			"#define DEF_COLOR_PRE_CURVE %s\n"
 			"#define DEF_COLOR_MAPPING %s\n"
 			"#define DEF_COLOR_POST_CURVE %s\n"
+			"#define DEF_COLOR_COEFFICIENTS %s\n"
+			"#define DEF_COLOR_RANGE %s\n"
 			"#define DEF_VARIANT %s\n",
 			ARRAY_LENGTH(((union weston_color_curve_parametric_chan_data){}).data),
 			req->tint ? "true" : "false",
@@ -274,6 +303,8 @@ create_fragment_shader_config_string(const struct gl_shader_requirements *req)
 			gl_shader_color_curve_to_string(req->color_pre_curve),
 			gl_shader_color_mapping_to_string(req->color_mapping),
 			gl_shader_color_curve_to_string(req->color_post_curve),
+			gl_shader_color_coefficients_to_string(req->color_coefficients),
+			gl_shader_color_range_to_string(req->color_range),
 			gl_shader_texture_variant_to_string(req->variant));
 	if (size < 0)
 		return NULL;

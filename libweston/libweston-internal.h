@@ -83,6 +83,10 @@ enum weston_renderer_border_side {
 	WESTON_RENDERER_BORDER_BOTTOM = 3,
 };
 
+enum weston_renderer_feature {
+	WESTON_RENDERER_FEATURE_COLOR_REP = 1,
+};
+
 struct weston_renderer {
 	int (*read_pixels)(struct weston_output *output,
 			   const struct pixel_format_info *format, void *pixels,
@@ -210,6 +214,7 @@ struct weston_renderer {
 	const struct gl_renderer_interface *gl;
 	const struct vulkan_renderer_interface *vulkan;
 	const struct pixman_renderer_interface *pixman;
+	enum weston_renderer_feature feature_mask;
 
 	/* Sets the output border.
 	 *

@@ -39,6 +39,7 @@
 #include "drm-internal.h"
 
 #include "color.h"
+#include "color-representation.h"
 #include "linux-dmabuf.h"
 #include "presentation-time-server-protocol.h"
 #include "linux-dmabuf-unstable-v1-server-protocol.h"
@@ -142,13 +143,51 @@ drm_output_try_paint_node_on_plane(struct drm_plane *plane,
 	state->in_fence_fd = ev->surface->acquire_fence_fd;
 
 	if (fb->format && fb->format->color_model == COLOR_MODEL_YUV) {
+		enum weston_color_coefficients weston_color_coefficients;
+		enum weston_color_range weston_color_range;
 		enum wdrm_plane_color_encoding color_encoding;
 		enum wdrm_plane_color_range color_range;
 
-		/* These values will become dynamic once we implement the
-		 * color-representation protocol. */
-		color_encoding = WDRM_PLANE_COLOR_ENCODING_DEFAULT;
-		color_range = WDRM_PLANE_COLOR_RANGE_DEFAULT;
+		if (surface->color_representation.coefficients == WESTON_COLOR_COEFFICIENTS_INVALID)
+			weston_color_coefficients =
+				weston_get_default_color_coefficients_for_format(fb->format->format);
+		else
+			weston_color_coefficients =
+				surface->color_representation.coefficients;
+
+		if (surface->color_representation.range == WESTON_COLOR_RANGE_INVALID)
+			weston_color_range =
+				weston_get_default_color_range_for_format(fb->format->format);
+		else
+			weston_color_range = surface->color_representation.range;
+
+		switch (weston_color_coefficients) {
+		case WESTON_COLOR_COEFFICIENTS_BT601:
+			color_encoding = WDRM_PLANE_COLOR_ENCODING_BT601;
+			break;
+		case WESTON_COLOR_COEFFICIENTS_BT709:
+			color_encoding = WDRM_PLANE_COLOR_ENCODING_BT709;
+			break;
+		case WESTON_COLOR_COEFFICIENTS_BT2020:
+			color_encoding = WDRM_PLANE_COLOR_ENCODING_BT2020;
+			break;
+		case WESTON_COLOR_COEFFICIENTS_INVALID:
+		case WESTON_COLOR_COEFFICIENTS_IDENTITY:
+			assert(0);
+			goto out;
+		}
+
+		switch (weston_color_range) {
+		case WESTON_COLOR_RANGE_FULL:
+			color_range = WDRM_PLANE_COLOR_RANGE_FULL;
+			break;
+		case WESTON_COLOR_RANGE_LIMITED:
+			color_range = WDRM_PLANE_COLOR_RANGE_LIMITED;
+			break;
+		case WESTON_COLOR_RANGE_INVALID:
+			assert(0);
+			goto out;
+		}
 
 		if (plane->props[WDRM_PLANE_COLOR_ENCODING].prop_id == 0) {
 			if (color_encoding != WDRM_PLANE_COLOR_ENCODING_DEFAULT) {

@@ -189,6 +189,17 @@ struct client_buffer_create_data {
 	int height;
 };
 
+struct color_state {
+	bool create_color_representation_surface;
+	enum wp_color_representation_surface_v1_coefficients coefficients;
+	enum wp_color_representation_surface_v1_range range;
+};
+
+struct expected_error {
+	const struct wl_interface *intf;
+	uint32_t code;
+};
+
 struct client_buffer_case {
 	uint32_t drm_format;
 	const char *drm_format_name;
@@ -196,7 +207,8 @@ struct client_buffer_case {
 	struct client_buffer *(*create_buffer)(struct client *client,
 					       uint32_t drm_format,
 					       enum buffer_type type,
-					       pixman_image_t *rgb_image);
+					       pixman_image_t *rgb_image,
+					       const struct color_state *color_state);
 };
 
 #define UDMABUF_CREATE		_IOW('u', 0x42, struct udmabuf_create)
@@ -463,7 +475,8 @@ static struct client_buffer *
 rgba4444_create_buffer(struct client *client,
 		       uint32_t drm_format,
 		       enum buffer_type type,
-		       pixman_image_t *rgb_image)
+		       pixman_image_t *rgb_image,
+		       const struct color_state *color_state)
 {
 	static const int swizzles[][4] = {
 		{ 3, 2, 1, 0 }, /* RGBX4444, RGBA4444 */
@@ -563,7 +576,8 @@ static struct client_buffer *
 rgba5551_create_buffer(struct client *client,
 		       uint32_t drm_format,
 		       enum buffer_type type,
-		       pixman_image_t *rgb_image)
+		       pixman_image_t *rgb_image,
+		       const struct color_state *color_state)
 {
 	struct image_header src = image_header_from(rgb_image);
 	struct client_buffer_create_data args = create_init(drm_format, type, &src);
@@ -622,7 +636,8 @@ static struct client_buffer *
 rgb565_create_buffer(struct client *client,
 		     uint32_t drm_format,
 		     enum buffer_type type,
-		     pixman_image_t *rgb_image)
+		     pixman_image_t *rgb_image,
+		     const struct color_state *color_state)
 {
 	struct image_header src = image_header_from(rgb_image);
 	struct client_buffer_create_data args = create_init(drm_format, type, &src);
@@ -671,7 +686,8 @@ static struct client_buffer *
 rgb888_create_buffer(struct client *client,
 		     uint32_t drm_format,
 		     enum buffer_type type,
-		     pixman_image_t *rgb_image)
+		     pixman_image_t *rgb_image,
+		     const struct color_state *color_state)
 {
 	struct image_header src = image_header_from(rgb_image);
 	struct client_buffer_create_data args = create_init(drm_format, type, &src);
@@ -733,7 +749,8 @@ static struct client_buffer *
 rgba8888_create_buffer(struct client *client,
 		       uint32_t drm_format,
 		       enum buffer_type type,
-		       pixman_image_t *rgb_image)
+		       pixman_image_t *rgb_image,
+		       const struct color_state *color_state)
 {
 	static const int swizzles[][4] = {
 		{ 3, 2, 1, 0 }, /* RGBX8888, RGBA8888 */
@@ -833,7 +850,8 @@ static struct client_buffer *
 rgba2101010_create_buffer(struct client *client,
 			  uint32_t drm_format,
 			  enum buffer_type type,
-			  pixman_image_t *rgb_image)
+			  pixman_image_t *rgb_image,
+			  const struct color_state *color_state)
 {
 	struct image_header src = image_header_from(rgb_image);
 	struct client_buffer_create_data args = create_init(drm_format, type, &src);
@@ -894,7 +912,8 @@ static struct client_buffer *
 rgba16161616_create_buffer(struct client *client,
 			   uint32_t drm_format,
 			   enum buffer_type type,
-			   pixman_image_t *rgb_image)
+			   pixman_image_t *rgb_image,
+			   const struct color_state *color_state)
 {
 	static const int swizzles[][4] = {
 		{ 2, 1, 0, 3 }, /* XRGB16161616, ARGB16161616 */
@@ -999,7 +1018,8 @@ static struct client_buffer *
 rgba16161616f_create_buffer(struct client *client,
 			    uint32_t drm_format,
 			    enum buffer_type type,
-			    pixman_image_t *rgb_image)
+			    pixman_image_t *rgb_image,
+			    const struct color_state *color_state)
 {
 	static const int swizzles[][4] = {
 		{ 2, 1, 0, 3 }, /* XRGB16161616F, ARGB16161616F */
@@ -1079,8 +1099,9 @@ rgba16161616f_create_buffer(struct client *client,
  * This is intended to be obvious and accurate, not fast.
  */
 static void
-x8r8g8b8_to_ycbcr8_bt709(uint32_t xrgb,
-			 uint8_t *y_out, uint8_t *cb_out, uint8_t *cr_out)
+x8r8g8b8_to_ycbcr8(uint32_t xrgb,
+		   const struct color_state *color_state,
+		   uint8_t *y_out, uint8_t *cb_out, uint8_t *cr_out)
 {
 	double y, cb, cr;
 	double r = (xrgb >> 16) & 0xff;
@@ -1093,16 +1114,56 @@ x8r8g8b8_to_ycbcr8_bt709(uint32_t xrgb,
 	b /= 255.0;
 
 	/* Y normalized to [0.0, 1.0], Cb and Cr [-0.5, 0.5] */
-	y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-	cr = (r - y) / 1.5748;
-	cb = (b - y) / 1.8556;
+	switch ((int)color_state->coefficients) {
+	case 0:
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709:
+		/* We choose BT709 as default */
+		y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+		cr = (r - y) / 1.5748;
+		cb = (b - y) / 1.8556;
+		break;
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601:
+		y = 0.299 * r + 0.587 * g + 0.114 * b;
+		cr = (r - y) / 1.402;
+		cb = (b - y) / 1.772;
+		break;
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020:
+		y = 0.2627 * r + 0.678 * g + 0.0593 * b;
+		cr = (r - y) / 1.4747;
+		cb = (b - y) / 1.8814;
+		break;
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY:
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_FCC:
+		/* For protocol error testing ensure we create invalid output */
+		y = 0;
+		cr = 0;
+		cb = 0;
+		break;
+	default:
+		test_assert_not_reached("Coefficients not handled");
+	}
 
-	/* limited range quantization to 8 bit */
-	*y_out = round(219.0 * y + 16.0);
-	if (cr_out)
-		*cr_out = round(224.0 * cr + 128.0);
-	if (cb_out)
-		*cb_out = round(224.0 * cb + 128.0);
+	/* limited range quantization to [9, 16]-bit aligned to the MSB */
+	switch ((int)color_state->range) {
+	case 0:
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED:
+		/* We choose narrow range as default */
+		*y_out = round(219.0 * y + 16.0);
+		if (cr_out)
+			*cr_out = round(224.0 * cr + 128.0);
+		if (cb_out)
+			*cb_out = round(224.0 * cb + 128.0);
+		break;
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL:
+		*y_out = round(255.0 * y);
+		if (cr_out)
+			*cr_out = round(255.0 * cr + 128.0);
+		if (cb_out)
+			*cb_out = round(255.0 * cb + 128.0);
+		break;
+	default:
+		test_assert_not_reached("Range not handled");
+	}
 }
 
 /*
@@ -1111,8 +1172,9 @@ x8r8g8b8_to_ycbcr8_bt709(uint32_t xrgb,
  * aligned to the most significant bit with the least significant bits set to 0.
  */
 static void
-x8r8g8b8_to_ycbcr16_bt709(uint32_t xrgb, int depth,
-			  uint16_t *y_out, uint16_t *cb_out, uint16_t *cr_out)
+x8r8g8b8_to_ycbcr16_msb(uint32_t xrgb, int depth,
+			const struct color_state *color_state,
+			uint16_t *y_out, uint16_t *cb_out, uint16_t *cr_out)
 {
 	uint16_t d;
 	double y, cb, cr;
@@ -1133,18 +1195,60 @@ x8r8g8b8_to_ycbcr16_bt709(uint32_t xrgb, int depth,
 	b /= 255.0;
 
 	/* Y normalized to [0.0, 1.0], Cb and Cr [-0.5, 0.5] */
-	y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-	cr = (r - y) / 1.5748;
-	cb = (b - y) / 1.8556;
+	switch ((int)color_state->coefficients) {
+	case 0:
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709:
+		/* We choose BT709 as default */
+		y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+		cr = (r - y) / 1.5748;
+		cb = (b - y) / 1.8556;
+		break;
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601:
+		y = 0.299 * r + 0.587 * g + 0.114 * b;
+		cr = (r - y) / 1.402;
+		cb = (b - y) / 1.772;
+		break;
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020:
+		y = 0.2627 * r + 0.678 * g + 0.0593 * b;
+		cr = (r - y) / 1.4747;
+		cb = (b - y) / 1.8814;
+		break;
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY:
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_FCC:
+		/* For protocol error testing ensure we create invalid output */
+		y = 0;
+		cr = 0;
+		cb = 0;
+		break;
+	default:
+		test_assert_not_reached("Coefficients not handled");
+	}
 
 	/* limited range quantization to [9, 16]-bit aligned to the MSB */
-	*y_out = (uint16_t) round((219.0 * y + 16.0) * d) << (16 - depth);
-	if (cr_out)
-		*cr_out = (uint16_t)
-			round((224.0 * cr + 128.0) * d) << (16 - depth);
-	if (cb_out)
-		*cb_out = (uint16_t)
-			round((224.0 * cb + 128.0) * d) << (16 - depth);
+	switch ((int)color_state->range) {
+	case 0:
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED:
+		/* We choose narrow range as default */
+		*y_out = (uint16_t) round((219.0 * y + 16.0) * d) << (16 - depth);
+		if (cr_out)
+			*cr_out = (uint16_t)
+				round((224.0 * cr + 128.0) * d) << (16 - depth);
+		if (cb_out)
+			*cb_out = (uint16_t)
+				round((224.0 * cb + 128.0) * d) << (16 - depth);
+		break;
+	case WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL:
+		*y_out = (uint16_t) round((255.0 * y) * d) << (16 - depth);
+		if (cr_out)
+			*cr_out = (uint16_t)
+				round((255.0 * cr + 128.0) * d) << (16 - depth);
+		if (cb_out)
+			*cb_out = (uint16_t)
+				round((255.0 * cb + 128.0) * d) << (16 - depth);
+		break;
+	default:
+		test_assert_not_reached("Range not handled");
+	}
 }
 
 /*
@@ -1165,7 +1269,8 @@ static struct client_buffer *
 y_u_v_create_buffer(struct client *client,
 		    uint32_t drm_format,
 		    enum buffer_type type,
-		    pixman_image_t *rgb_image)
+		    pixman_image_t *rgb_image,
+		    const struct color_state *color_state)
 {
 	struct image_header src = image_header_from(rgb_image);
 	struct client_buffer_create_data args = create_init(drm_format, type, &src);
@@ -1276,12 +1381,12 @@ y_u_v_create_buffer(struct client *client,
 			 * alternate Cb/Cr rows.
 			 */
 			if ((y & (sub_y - 1)) == 0 && (x & (sub_x - 1)) == 0) {
-				x8r8g8b8_to_ycbcr8_bt709(argb, y_row + x,
-							 u_row + x / sub_x,
-							 v_row + x / sub_x);
+				x8r8g8b8_to_ycbcr8(argb, color_state, y_row + x,
+						   u_row + x / sub_x,
+						   v_row + x / sub_x);
 			} else {
-				x8r8g8b8_to_ycbcr8_bt709(argb, y_row + x,
-							 NULL, NULL);
+				x8r8g8b8_to_ycbcr8(argb, color_state, y_row + x,
+						   NULL, NULL);
 			}
 		}
 	}
@@ -1304,7 +1409,8 @@ static struct client_buffer *
 nv12_create_buffer(struct client *client,
 		   uint32_t drm_format,
 		   enum buffer_type type,
-		   pixman_image_t *rgb_image)
+		   pixman_image_t *rgb_image,
+		   const struct color_state *color_state)
 {
 	static const int swizzles[][2] = {
 		{ 0, 1 }, /* NV12 */
@@ -1375,14 +1481,14 @@ nv12_create_buffer(struct client *client,
 			 * do the necessary filtering/averaging/siting.
 			 */
 			if ((y & 1) == 0 && (x & 1) == 0) {
-				x8r8g8b8_to_ycbcr8_bt709(argb, y_row + x,
-							 &cb, &cr);
+				x8r8g8b8_to_ycbcr8(argb, color_state, y_row + x,
+						   &cb, &cr);
 				*(uv_row + x / 2) =
 					((uint16_t) cr << (swizzles[idx][1] * 8)) |
 					((uint16_t) cb << (swizzles[idx][0] * 8));
 			} else {
-				x8r8g8b8_to_ycbcr8_bt709(argb, y_row + x,
-							 NULL, NULL);
+				x8r8g8b8_to_ycbcr8(argb, color_state, y_row + x,
+						   NULL, NULL);
 			}
 		}
 	}
@@ -1405,7 +1511,8 @@ static struct client_buffer *
 nv16_create_buffer(struct client *client,
 		   uint32_t drm_format,
 		   enum buffer_type type,
-		   pixman_image_t *rgb_image)
+		   pixman_image_t *rgb_image,
+		   const struct color_state *color_state)
 {
 	static const int swizzles[][2] = {
 		{ 0, 1 }, /* NV16 */
@@ -1477,14 +1584,14 @@ nv16_create_buffer(struct client *client,
 			 * do the necessary filtering/averaging/siting.
 			 */
 			if ((x & 1) == 0) {
-				x8r8g8b8_to_ycbcr8_bt709(argb, y_row + x,
-							 &cb, &cr);
+				x8r8g8b8_to_ycbcr8(argb, color_state, y_row + x,
+						   &cb, &cr);
 				*(uv_row + x / 2) =
 					((uint16_t) cr << (swizzles[idx][1] * 8)) |
 					((uint16_t) cb << (swizzles[idx][0] * 8));
 			} else {
-				x8r8g8b8_to_ycbcr8_bt709(argb, y_row + x,
-							 NULL, NULL);
+				x8r8g8b8_to_ycbcr8(argb, color_state, y_row + x,
+						   NULL, NULL);
 			}
 		}
 	}
@@ -1507,7 +1614,8 @@ static struct client_buffer *
 nv24_create_buffer(struct client *client,
 		   uint32_t drm_format,
 		   enum buffer_type type,
-		   pixman_image_t *rgb_image)
+		   pixman_image_t *rgb_image,
+		   const struct color_state *color_state)
 {
 	static const int swizzles[][2] = {
 		{ 0, 1 }, /* NV24 */
@@ -1574,8 +1682,8 @@ nv24_create_buffer(struct client *client,
 			 */
 			argb = *(rgb_row + x / 2 * 2);
 
-			x8r8g8b8_to_ycbcr8_bt709(argb, y_row + x,
-						 &cb, &cr);
+			x8r8g8b8_to_ycbcr8(argb, color_state, y_row + x,
+					   &cb, &cr);
 			*(uv_row + x) =
 				((uint16_t) cr << (swizzles[idx][1] * 8)) |
 				((uint16_t) cb << (swizzles[idx][0] * 8));
@@ -1604,7 +1712,8 @@ static struct client_buffer *
 yuyv_create_buffer(struct client *client,
 		   uint32_t drm_format,
 		   enum buffer_type type,
-		   pixman_image_t *rgb_image)
+		   pixman_image_t *rgb_image,
+		   const struct color_state *color_state)
 {
 	static const int swizzles[][4] = {
 		{ 0, 1, 2, 3 }, /* YUYV */
@@ -1663,7 +1772,8 @@ yuyv_create_buffer(struct client *client,
 			 * sub-sampling does not require proper
 			 * filtering/averaging/siting.
 			 */
-			x8r8g8b8_to_ycbcr8_bt709(*(rgb_row + x), &y0, &cb, &cr);
+			x8r8g8b8_to_ycbcr8(*(rgb_row + x), color_state, &y0,
+					   &cb, &cr);
 			*(yuv_row + x / 2) =
 				((uint32_t)cr << (swizzles[idx][3] * 8)) |
 				((uint32_t)y0 << (swizzles[idx][2] * 8)) |
@@ -1685,7 +1795,8 @@ static struct client_buffer *
 xyuv8888_create_buffer(struct client *client,
 		       uint32_t drm_format,
 		       enum buffer_type type,
-		       pixman_image_t *rgb_image)
+		       pixman_image_t *rgb_image,
+		       const struct color_state *color_state)
 {
 	struct image_header src = image_header_from(rgb_image);
 	struct client_buffer_create_data args = create_init(drm_format, type, &src);
@@ -1723,7 +1834,8 @@ xyuv8888_create_buffer(struct client *client,
 			 * result as the other YUV variants, so we can use the
 			 * same reference image for checking.
 			 */
-			x8r8g8b8_to_ycbcr8_bt709(*(rgb_row + x / 2 * 2), &y0, &cb, &cr);
+			x8r8g8b8_to_ycbcr8(*(rgb_row + x / 2 * 2), color_state,
+					   &y0, &cb, &cr);
 			/*
 			 * The unused byte is intentionally set to "garbage"
 			 * to catch any accidental use of it in the compositor.
@@ -1758,7 +1870,8 @@ static struct client_buffer *
 p016_create_buffer(struct client *client,
 		   uint32_t drm_format,
 		   enum buffer_type type,
-		   pixman_image_t *rgb_image)
+		   pixman_image_t *rgb_image,
+		   const struct color_state *color_state)
 {
 	struct image_header src = image_header_from(rgb_image);
 	struct client_buffer_create_data args = create_init(drm_format, type, &src);
@@ -1828,14 +1941,16 @@ p016_create_buffer(struct client *client,
 			 * do the necessary filtering/averaging/siting.
 			 */
 			if ((x & 1) == 0 && (y & 1) == 0) {
-				x8r8g8b8_to_ycbcr16_bt709(argb, depth,
-							  y_row + x,  &cb, &cr);
+				x8r8g8b8_to_ycbcr16_msb(argb, depth,
+							color_state,  y_row + x,
+							&cb, &cr);
 				*(uv_row + x / 2) =
 					((uint32_t) cr << 16) |
 					((uint32_t) cb << 0);
 			} else {
-				x8r8g8b8_to_ycbcr16_bt709(argb, depth,
-							  y_row + x, NULL, NULL);
+				x8r8g8b8_to_ycbcr16_msb(argb, depth,
+							color_state,
+							y_row + x, NULL, NULL);
 			}
 		}
 	}
@@ -1844,19 +1959,43 @@ p016_create_buffer(struct client *client,
 }
 
 static void
-show_window_with_client_buffer(struct client *client, struct client_buffer *buf)
+show_window_with_client_buffer(struct client *client, struct client_buffer *buf,
+			       const struct color_state *color_state,
+			       const struct expected_error *expected_error)
 {
 	struct surface *surface = client->surface;
+	struct wp_color_representation_surface_v1 *color_representation_surface = NULL;
 	int done;
+
+	if (color_state->create_color_representation_surface) {
+		color_representation_surface =
+			wp_color_representation_manager_v1_get_surface (client->color_representation,
+									surface->wl_surface);
+		if (color_state->coefficients != 0)
+			wp_color_representation_surface_v1_set_coefficients_and_range (color_representation_surface,
+										       color_state->coefficients,
+										       color_state->range);
+	}
 
 	weston_test_move_surface(client->test->weston_test, surface->wl_surface,
 				 4, 4);
 	wl_surface_attach(surface->wl_surface, buf->wl_buffer, 0, 0);
 	wl_surface_damage(surface->wl_surface, 0, 0, buf->width,
 			  buf->height);
-	frame_callback_set(surface->wl_surface, &done);
-	wl_surface_commit(surface->wl_surface);
-	frame_callback_wait(client, &done);
+
+	if (expected_error->intf != NULL) {
+		wl_surface_commit(surface->wl_surface);
+		expect_protocol_error(client,
+				      expected_error->intf,
+				      expected_error->code);
+	} else {
+		frame_callback_set(surface->wl_surface, &done);
+		wl_surface_commit(surface->wl_surface);
+		frame_callback_wait(client, &done);
+	}
+
+	if (color_representation_surface)
+		wp_color_representation_surface_v1_destroy(color_representation_surface);
 }
 
 static const struct client_buffer_case client_buffer_cases[] = {
@@ -1919,11 +2058,31 @@ static const struct client_buffer_case client_buffer_cases[] = {
 	{ FMT(P010), 5, p016_create_buffer },
 	{ FMT(P012), 5, p016_create_buffer },
 	{ FMT(P016), 5, p016_create_buffer },
+
 #undef FMT
+};
+
+static const struct color_state color_state_cases[] = {
+#define CRS(x) WP_COLOR_REPRESENTATION_SURFACE_V1_ ##x
+	{ false, 0, 0 },
+	{ true, 0, 0 },
+	{ true, CRS(COEFFICIENTS_IDENTITY), CRS(RANGE_LIMITED) },
+	{ true, CRS(COEFFICIENTS_IDENTITY), CRS(RANGE_FULL) },
+	{ true, CRS(COEFFICIENTS_BT601), CRS(RANGE_LIMITED) },
+	{ true, CRS(COEFFICIENTS_BT601), CRS(RANGE_FULL) },
+	{ true, CRS(COEFFICIENTS_BT709), CRS(RANGE_LIMITED) },
+	{ true, CRS(COEFFICIENTS_BT709), CRS(RANGE_FULL) },
+	{ true, CRS(COEFFICIENTS_BT2020), CRS(RANGE_LIMITED) },
+	{ true, CRS(COEFFICIENTS_BT2020), CRS(RANGE_FULL) },
+	{ true, CRS(COEFFICIENTS_FCC), CRS(RANGE_LIMITED) },
+	{ true, CRS(COEFFICIENTS_FCC), CRS(RANGE_FULL) },
+#undef CRS
 };
 
 static enum test_result_code
 test_client_buffer(const struct client_buffer_case *cb_case,
+		   const struct color_state *color_state,
+		   const struct expected_error *expected_error,
 		   enum buffer_type type)
 {
 	enum test_result_code res = RESULT_SKIP;
@@ -1962,20 +2121,122 @@ test_client_buffer(const struct client_buffer_case *cb_case,
 	client = create_client();
 	client->surface = create_test_surface(client);
 
-	buf = cb_case->create_buffer(client, cb_case->drm_format, type, img);
+	buf = cb_case->create_buffer(client, cb_case->drm_format, type, img,
+				     color_state);
 	if (buf) {
-		show_window_with_client_buffer(client, buf);
-
-		match = verify_screen_content(client, "client-buffer",
-					      cb_case->ref_seq_no, NULL, 0,
-					      NULL);
-		res = match ? RESULT_OK : RESULT_FAIL;
+		show_window_with_client_buffer(client, buf, color_state,
+					       expected_error);
+		if (expected_error->intf != NULL) {
+			res = RESULT_OK;
+		} else {
+			match = verify_screen_content(client, "client-buffer",
+						      cb_case->ref_seq_no, NULL,
+						      0, NULL);
+			res = match ? RESULT_OK : RESULT_FAIL;
+		}
 
 		client_buffer_destroy(buf);
 	}
 
 	pixman_image_unref(img);
 	client_destroy(client);
+
+	return res;
+}
+
+static enum test_result_code
+test_color_states(const struct client_buffer_case *cb_case,
+                  enum buffer_type type)
+{
+	const struct pixel_format_info *info;
+	enum test_result_code res = RESULT_OK;
+	bool format_is_yuv;
+
+	info = pixel_format_get_info(cb_case->drm_format);
+	test_assert_ptr_not_null(info);
+	format_is_yuv = info->color_model == COLOR_MODEL_YUV;
+
+	for (size_t i = 0; i < ARRAY_LENGTH(color_state_cases); i++) {
+		const struct color_state *color_state = &color_state_cases[i];
+		struct expected_error expected_error = { 0 };
+		enum test_result_code local_res;
+
+		testlog("%s: coefficients %u range %u\n", get_test_name(),
+			color_state->coefficients, color_state->range);
+
+		if (format_is_yuv) {
+			switch ((int)color_state->coefficients) {
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_FCC:
+				expected_error.intf =
+					&wp_color_representation_surface_v1_interface;
+				expected_error.code =
+					WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS;
+				break;
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY:
+				if (color_state->range == WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED) {
+					expected_error.intf =
+						&wp_color_representation_surface_v1_interface;
+					expected_error.code =
+						WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS;
+				} else {
+					expected_error.intf =
+						&wp_color_representation_surface_v1_interface;
+					expected_error.code =
+						WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_PIXEL_FORMAT;
+				}
+				break;
+			case 0:
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709:
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601:
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020:
+				break;
+			default:
+				test_assert_not_reached("Coefficients not handled");
+			}
+		} else {
+			switch ((int)color_state->coefficients) {
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_FCC:
+				expected_error.intf =
+					&wp_color_representation_surface_v1_interface;
+				expected_error.code =
+					WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS;
+				break;
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709:
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601:
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020:
+				expected_error.intf =
+					&wp_color_representation_surface_v1_interface;
+				expected_error.code =
+					WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_PIXEL_FORMAT;
+				break;
+			case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY:
+				if (color_state->range == WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED) {
+					expected_error.intf =
+						&wp_color_representation_surface_v1_interface;
+					expected_error.code =
+						WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS;
+				}
+				break;
+			case 0:
+				break;
+			default:
+				test_assert_not_reached("Coefficients not handled");
+			}
+		}
+
+
+		local_res = test_client_buffer(cb_case, color_state,
+					       &expected_error, type);
+		if (res == RESULT_OK) {
+			continue;
+		} else if (local_res == RESULT_SKIP) {
+			res = RESULT_SKIP;
+			continue;
+		} else {
+			res = local_res;
+			break;
+		}
+	}
 
 	return res;
 }
@@ -2039,7 +2300,7 @@ TEST_P(client_buffer_shm, client_buffer_cases)
 
 	testlog("%s: format %s\n", get_test_name(), cb_case->drm_format_name);
 
-	res = test_client_buffer(cb_case, BUFFER_TYPE_SHM);
+	res = test_color_states(cb_case, BUFFER_TYPE_SHM);
 	if (res == RESULT_SKIP) {
 		test_assert_false(format_must_pass(cb_case->drm_format,
 						   args->shm_format_must_pass,
@@ -2068,7 +2329,7 @@ TEST_P(client_buffer_drm, client_buffer_cases)
 
 	testlog("%s: format %s\n", get_test_name(), cb_case->drm_format_name);
 
-	res = test_client_buffer(cb_case, BUFFER_TYPE_DMABUF);
+	res = test_color_states(cb_case, BUFFER_TYPE_DMABUF);
 	if (res == RESULT_SKIP) {
 		test_assert_false(format_must_pass(cb_case->drm_format,
 						   args->dmabuf_format_must_pass,
