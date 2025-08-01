@@ -104,9 +104,6 @@ static void
 weston_output_transform_scale_init(struct weston_output *output,
 				   uint32_t transform, uint32_t scale);
 
-static void
-weston_compositor_build_view_list(struct weston_compositor *compositor);
-
 static char *
 weston_output_create_heads_string(struct weston_output *output);
 
@@ -147,19 +144,6 @@ weston_view_dirty_paint_nodes(struct weston_view *view)
 		if (node->plane == &node->output->primary_plane ||
 		    !node->is_fully_blended)
 			node->status |= PAINT_NODE_VISIBILITY_DIRTY;
-	}
-}
-
-static void
-weston_surface_dirty_paint_nodes(struct weston_surface *surface,
-				 enum paint_node_status status)
-{
-	struct weston_paint_node *node;
-
-	wl_list_for_each(node, &surface->paint_node_list, surface_link) {
-		assert(node->surface == surface);
-
-		node->status |= status;
 	}
 }
 
@@ -676,16 +660,6 @@ weston_output_mode_switch_to_temporary(struct weston_output *output,
 	return 0;
 }
 
-static void
-region_init_infinite(pixman_region32_t *region)
-{
-	pixman_region32_init_rect(region, INT32_MIN, INT32_MIN,
-				  UINT32_MAX, UINT32_MAX);
-}
-
-static struct weston_subsurface *
-weston_surface_to_subsurface(struct weston_surface *surface);
-
 static struct weston_view *
 weston_view_create_internal(struct weston_surface *surface)
 {
@@ -794,7 +768,7 @@ weston_presentation_feedback_discard(
 	wl_resource_destroy(feedback->resource);
 }
 
-static void
+void
 weston_presentation_feedback_discard_list(struct wl_list *list)
 {
 	struct weston_presentation_feedback *feedback, *tmp;
@@ -862,90 +836,6 @@ weston_presentation_feedback_present_list(struct wl_list *list,
 		weston_presentation_feedback_present(feedback, output,
 						     refresh_nsec, ts, seq,
 						     flags);
-}
-
-static void
-surface_state_handle_buffer_destroy(struct wl_listener *listener, void *data)
-{
-	struct weston_surface_state *state =
-		container_of(listener, struct weston_surface_state,
-			     buffer_destroy_listener);
-
-	state->buffer = NULL;
-}
-
-static void
-weston_surface_state_init(struct weston_surface *surface,
-			  struct weston_surface_state *state)
-{
-	state->status = WESTON_SURFACE_CLEAN;
-	state->buffer = NULL;
-	state->buffer_destroy_listener.notify =
-		surface_state_handle_buffer_destroy;
-	state->buf_offset = weston_coord_surface(0, 0, surface);
-
-	pixman_region32_init(&state->damage_surface);
-	pixman_region32_init(&state->damage_buffer);
-	pixman_region32_init(&state->opaque);
-	region_init_infinite(&state->input);
-
-	wl_list_init(&state->frame_callback_list);
-	wl_list_init(&state->feedback_list);
-
-	state->buffer_viewport.buffer.transform = WL_OUTPUT_TRANSFORM_NORMAL;
-	state->buffer_viewport.buffer.scale = 1;
-	state->buffer_viewport.buffer.src_width = wl_fixed_from_int(-1);
-	state->buffer_viewport.surface.width = -1;
-
-	state->acquire_fence_fd = -1;
-
-	state->desired_protection = WESTON_HDCP_DISABLE;
-	state->protection_mode = WESTON_SURFACE_PROTECTION_MODE_RELAXED;
-
-	state->color_profile = NULL;
-	state->render_intent = NULL;
-}
-
-static void
-weston_surface_state_fini(struct weston_surface_state *state)
-{
-	struct wl_resource *cb, *next;
-
-	wl_resource_for_each_safe(cb, next, &state->frame_callback_list)
-		wl_resource_destroy(cb);
-
-	weston_presentation_feedback_discard_list(&state->feedback_list);
-
-	pixman_region32_fini(&state->input);
-	pixman_region32_fini(&state->opaque);
-	pixman_region32_fini(&state->damage_surface);
-	pixman_region32_fini(&state->damage_buffer);
-
-	if (state->buffer)
-		wl_list_remove(&state->buffer_destroy_listener.link);
-	state->buffer = NULL;
-
-	fd_clear(&state->acquire_fence_fd);
-	weston_buffer_release_reference(&state->buffer_release_ref, NULL);
-
-	weston_color_profile_unref(state->color_profile);
-	state->color_profile = NULL;
-	state->render_intent = NULL;
-}
-
-static void
-weston_surface_state_set_buffer(struct weston_surface_state *state,
-				struct weston_buffer *buffer)
-{
-	if (state->buffer == buffer)
-		return;
-
-	if (state->buffer)
-		wl_list_remove(&state->buffer_destroy_listener.link);
-	state->buffer = buffer;
-	if (state->buffer)
-		wl_signal_add(&state->buffer->destroy_signal,
-			      &state->buffer_destroy_listener);
 }
 
 static void
@@ -2497,7 +2387,7 @@ convert_size_by_transform_scale(int32_t *width_out, int32_t *height_out,
 	}
 }
 
-static void
+void
 weston_surface_update_size(struct weston_surface *surface)
 {
 	struct weston_buffer_viewport *vp = &surface->buffer_viewport;
@@ -3240,75 +3130,6 @@ bind_single_pixel_buffer(struct wl_client *client, void *data, uint32_t version,
 	wl_resource_set_implementation(resource,
 				       &single_pixel_buffer_manager_implementation,
 				       NULL, NULL);
-}
-
-static enum weston_surface_status
-weston_surface_attach(struct weston_surface *surface,
-		      struct weston_surface_state *state,
-		      enum weston_surface_status status)
-{
-	WESTON_TRACE_FUNC_FLOW(&surface->flow_id);
-	struct weston_buffer *buffer = state->buffer;
-	struct weston_buffer *old_buffer = surface->buffer_ref.buffer;
-
-	if (!buffer) {
-		if (weston_surface_is_mapped(surface)) {
-			weston_surface_unmap(surface);
-			/* This is the unmapping commit */
-			surface->is_unmapping = true;
-			status |= WESTON_SURFACE_DIRTY_BUFFER;
-			status |= WESTON_SURFACE_DIRTY_BUFFER_PARAMS;
-			status |= WESTON_SURFACE_DIRTY_SIZE;
-		}
-
-		weston_buffer_reference(&surface->buffer_ref, NULL,
-					BUFFER_WILL_NOT_BE_ACCESSED);
-
-		surface->width_from_buffer = 0;
-		surface->height_from_buffer = 0;
-
-		return status;
-	}
-
-	/* Recalculate the surface size if the buffer dimensions or the
-	 * surface transforms (viewport, rotation/mirror, scale) have
-	 * changed. */
-	if (!old_buffer ||
-	    buffer->width != old_buffer->width ||
-	    buffer->height != old_buffer->height ||
-	    (status & WESTON_SURFACE_DIRTY_SIZE)) {
-		struct weston_buffer_viewport *vp = &state->buffer_viewport;
-		int32_t old_width = surface->width_from_buffer;
-		int32_t old_height = surface->height_from_buffer;
-
-		convert_size_by_transform_scale(&surface->width_from_buffer,
-						&surface->height_from_buffer,
-						buffer->width,
-						buffer->height,
-						vp->buffer.transform,
-						vp->buffer.scale);
-
-		if (surface->width_from_buffer != old_width ||
-		    surface->height_from_buffer != old_height) {
-			status |= WESTON_SURFACE_DIRTY_SIZE;
-		}
-	}
-
-	if (!old_buffer ||
-	    buffer->pixel_format != old_buffer->pixel_format ||
-	    buffer->format_modifier != old_buffer->format_modifier) {
-		surface->is_opaque = pixel_format_is_opaque(buffer->pixel_format);
-		status |= WESTON_SURFACE_DIRTY_BUFFER_PARAMS;
-	}
-
-	status |= WESTON_SURFACE_DIRTY_BUFFER;
-	weston_surface_dirty_paint_nodes(surface,
-					 PAINT_NODE_BUFFER_DIRTY);
-	old_buffer = NULL;
-	weston_buffer_reference(&surface->buffer_ref, buffer,
-				BUFFER_MAY_BE_ACCESSED);
-
-	return status;
 }
 
 /** weston_compositor_damage_all
@@ -4612,7 +4433,8 @@ surface_attach(struct wl_client *client,
 
 	/* Attach, attach, without commit in between does not send
 	 * wl_buffer.release. */
-	weston_surface_state_set_buffer(&surface->pending, buffer);
+	weston_buffer_reference(&surface->pending.buffer_ref, buffer,
+				BUFFER_WILL_NOT_BE_ACCESSED);
 
 	surface->pending.status |= WESTON_SURFACE_DIRTY_BUFFER;
 }
@@ -4712,21 +4534,6 @@ surface_set_input_region(struct wl_client *client,
 	surface->pending.status |= WESTON_SURFACE_DIRTY_INPUT;
 }
 
-static void
-weston_surface_commit_subsurface_order(struct weston_surface *surface)
-{
-	struct weston_subsurface *sub;
-	struct weston_view *view;
-
-	wl_list_for_each_reverse(sub, &surface->subsurface_list_pending,
-				 parent_link_pending) {
-		wl_list_remove(&sub->parent_link);
-		wl_list_insert(&surface->subsurface_list, &sub->parent_link);
-		wl_list_for_each(view, &sub->surface->views, surface_link)
-			weston_view_geometry_dirty(view);
-	}
-}
-
 WESTON_EXPORT_FOR_TESTS void
 weston_surface_build_buffer_matrix(const struct weston_surface *surface,
 				   struct weston_matrix *matrix)
@@ -4799,11 +4606,13 @@ weston_surface_is_pending_viewport_source_valid(
 
 	if ((pend->status & WESTON_SURFACE_DIRTY_BUFFER) ||
 		(pend->status & WESTON_SURFACE_DIRTY_SIZE)) {
-		if (pend->buffer) {
+		if (pend->buffer_ref.buffer) {
+			struct weston_buffer *buf = pend->buffer_ref.buffer;
+
 			convert_size_by_transform_scale(&width_from_buffer,
 							&height_from_buffer,
-							pend->buffer->width,
-							pend->buffer->height,
+							buf->width,
+							buf->height,
 							vp->buffer.transform,
 							vp->buffer.scale);
 		} else {
@@ -4861,233 +4670,11 @@ weston_surface_is_pending_viewport_dst_size_int(
 	       fixed_is_integer(vp->buffer.src_height);
 }
 
-/* Translate pending damage in buffer co-ordinates to surface
- * co-ordinates and union it with a pixman_region32_t.
- * This should only be called after the buffer is attached.
- */
-static void
-apply_damage_buffer(pixman_region32_t *dest,
-		    struct weston_surface *surface,
-		    struct weston_surface_state *state)
-{
-	struct weston_buffer *buffer = surface->buffer_ref.buffer;
-	pixman_region32_t buffer_damage;
-
-	/* wl_surface.damage_buffer needs to be clipped to the buffer,
-	 * translated into surface co-ordinates and unioned with
-	 * any other surface damage.
-	 * None of this makes sense if there is no buffer though.
-	 */
-	if (!buffer || !pixman_region32_not_empty(&state->damage_buffer))
-		return;
-
-
-	pixman_region32_intersect_rect(&state->damage_buffer,
-				       &state->damage_buffer,
-				       0, 0,
-				       buffer->width, buffer->height);
-	pixman_region32_init(&buffer_damage);
-	weston_matrix_transform_region(&buffer_damage,
-				       &surface->buffer_to_surface_matrix,
-				       &state->damage_buffer);
-	pixman_region32_union(dest, dest, &buffer_damage);
-	pixman_region32_fini(&buffer_damage);
-}
-
-static void
-weston_surface_set_desired_protection(struct weston_surface *surface,
-				      enum weston_hdcp_protection protection)
-{
-	struct weston_paint_node *pnode;
-
-	if (surface->desired_protection == protection)
-		return;
-
-	surface->desired_protection = protection;
-
-	wl_list_for_each(pnode, &surface->paint_node_list, surface_link) {
-		if (pixman_region32_not_empty(&pnode->visible))
-			weston_output_damage(pnode->output);
-	}
-}
-
-static void
-weston_surface_set_protection_mode(struct weston_surface *surface,
-				   enum weston_surface_protection_mode p_mode)
-{
-	struct content_protection *cp = surface->compositor->content_protection;
-	struct protected_surface *psurface;
-
-	surface->protection_mode = p_mode;
-	wl_list_for_each(psurface, &cp->protected_list, link) {
-		if (!psurface || psurface->surface != surface)
-			continue;
-		weston_protected_surface_send_event(psurface,
-						    surface->current_protection);
-	}
-}
-
-static enum weston_surface_status
-weston_surface_commit_state(struct weston_surface *surface,
-			    struct weston_surface_state *state)
-{
-	WESTON_TRACE_FUNC_FLOW(&surface->flow_id);
-	struct weston_view *view;
-	pixman_region32_t opaque;
-	enum weston_surface_status status = state->status;
-
-	/* wl_surface.set_buffer_transform */
-	/* wl_surface.set_buffer_scale */
-	/* wp_viewport.set_source */
-	/* wp_viewport.set_destination */
-	surface->buffer_viewport = state->buffer_viewport;
-
-	/* wl_surface.attach */
-	if (status & WESTON_SURFACE_DIRTY_BUFFER) {
-		/* zwp_surface_synchronization_v1.set_acquire_fence */
-		fd_move(&surface->acquire_fence_fd,
-			&state->acquire_fence_fd);
-		/* zwp_surface_synchronization_v1.get_release */
-		weston_buffer_release_move(&surface->buffer_release_ref,
-					   &state->buffer_release_ref);
-
-		/* wp_presentation.feedback */
-		weston_presentation_feedback_discard_list(&surface->feedback_list);
-
-		status |= weston_surface_attach(surface, state, status);
-	}
-	weston_surface_state_set_buffer(state, NULL);
-	assert(state->acquire_fence_fd == -1);
-	assert(state->buffer_release_ref.buffer_release == NULL);
-
-	if (status & WESTON_SURFACE_DIRTY_SIZE) {
-		weston_surface_build_buffer_matrix(surface,
-						   &surface->surface_to_buffer_matrix);
-		weston_matrix_invert(&surface->buffer_to_surface_matrix,
-			     	     &surface->surface_to_buffer_matrix);
-		weston_surface_dirty_paint_nodes(surface,
-						 PAINT_NODE_VIEW_DIRTY);
-		weston_surface_update_size(surface);
-	}
-
-	if ((status & (WESTON_SURFACE_DIRTY_BUFFER | WESTON_SURFACE_DIRTY_SIZE |
-		       WESTON_SURFACE_DIRTY_POS)) &&
-	     surface->committed)
-		surface->committed(surface, state->buf_offset);
-
-	state->buf_offset = weston_coord_surface(0, 0, surface);
-
-	/* wl_surface.damage and wl_surface.damage_buffer; only valid
-	 * in the same cycle as wl_surface.commit */
-	if (status & WESTON_SURFACE_DIRTY_BUFFER) {
-		TL_POINT(surface->compositor, TLP_CORE_COMMIT_DAMAGE,
-			TLP_SURFACE(surface), TLP_END);
-
-		pixman_region32_union(&surface->damage, &surface->damage,
-				      &state->damage_surface);
-
-		apply_damage_buffer(&surface->damage, surface, state);
-		surface->frame_commit_counter++;
-
-		pixman_region32_intersect_rect(&surface->damage,
-					       &surface->damage,
-					       0, 0,
-					       surface->width, surface->height);
-	}
-	pixman_region32_clear(&state->damage_buffer);
-	pixman_region32_clear(&state->damage_surface);
-
-	/* wl_surface.set_opaque_region */
-	if (status & (WESTON_SURFACE_DIRTY_SIZE |
-		      WESTON_SURFACE_DIRTY_BUFFER_PARAMS)) {
-		pixman_region32_init(&opaque);
-		pixman_region32_intersect_rect(&opaque, &state->opaque,
-					       0, 0,
-					       surface->width, surface->height);
-
-		if (!pixman_region32_equal(&opaque, &surface->opaque)) {
-			pixman_region32_copy(&surface->opaque, &opaque);
-			wl_list_for_each(view, &surface->views, surface_link)
-				weston_view_geometry_dirty(view);
-		}
-
-		pixman_region32_fini(&opaque);
-	}
-
-	/* wl_surface.set_input_region */
-	if (status & (WESTON_SURFACE_DIRTY_SIZE | WESTON_SURFACE_DIRTY_INPUT)) {
-		pixman_region32_intersect_rect(&surface->input, &state->input,
-					       0, 0,
-					       surface->width, surface->height);
-	}
-
-	/* wl_surface.frame */
-	wl_list_insert_list(&surface->frame_callback_list,
-			    &state->frame_callback_list);
-	wl_list_init(&state->frame_callback_list);
-
-	/* XXX:
-	 * What should happen with a feedback request, if there
-	 * is no wl_buffer attached for this commit?
-	 */
-
-	/* presentation.feedback */
-	wl_list_insert_list(&surface->feedback_list,
-			    &state->feedback_list);
-	wl_list_init(&state->feedback_list);
-
-	/* weston_protected_surface.enforced/relaxed */
-	if (surface->protection_mode != state->protection_mode)
-		weston_surface_set_protection_mode(surface,
-						   state->protection_mode);
-
-	/* weston_protected_surface.set_type */
-	weston_surface_set_desired_protection(surface, state->desired_protection);
-
-	/* color_management_surface_v1_interface.set_image_description or
-	 * color_management_surface_v1_interface.unset_image_description */
-	weston_surface_set_color_profile(surface, state->color_profile,
-					 state->render_intent);
-
-	wl_signal_emit(&surface->commit_signal, surface);
-
-	/* Surface is now quiescent */
-	surface->is_unmapping = false;
-	surface->is_mapping = false;
-	state->status = WESTON_SURFACE_CLEAN;
-
-	return status;
-}
-
-static enum weston_surface_status
-weston_surface_commit(struct weston_surface *surface)
-{
-	WESTON_TRACE_FUNC_FLOW(&surface->flow_id);
-	enum weston_surface_status status;
-
-	status = weston_surface_commit_state(surface, &surface->pending);
-
-	if (status & WESTON_SURFACE_DIRTY_SUBSURFACE_CONFIG)
-		weston_surface_commit_subsurface_order(surface);
-
-	weston_surface_schedule_repaint(surface);
-
-	return status;
-}
-
-static enum weston_surface_status
-weston_subsurface_commit(struct weston_subsurface *sub);
-
-static enum weston_surface_status
-weston_subsurface_parent_commit(struct weston_subsurface *sub,
-				int parent_is_synchronized);
-
 static void
 surface_commit(struct wl_client *client, struct wl_resource *resource)
 {
 	struct weston_surface *surface = wl_resource_get_user_data(resource);
 	WESTON_TRACE_FUNC_FLOW(&surface->flow_id);
-	struct weston_subsurface *sub = weston_surface_to_subsurface(surface);
 	enum weston_surface_status status;
 
 	if (!weston_surface_is_pending_viewport_source_valid(surface)) {
@@ -5113,7 +4700,7 @@ surface_commit(struct wl_client *client, struct wl_resource *resource)
 	if (surface->pending.acquire_fence_fd >= 0) {
 		assert(surface->synchronization_resource);
 
-		if (!surface->pending.buffer) {
+		if (!surface->pending.buffer_ref.buffer) {
 			fd_clear(&surface->pending.acquire_fence_fd);
 			wl_resource_post_error(surface->synchronization_resource,
 				ZWP_LINUX_SURFACE_SYNCHRONIZATION_V1_ERROR_NO_BUFFER,
@@ -5122,7 +4709,7 @@ surface_commit(struct wl_client *client, struct wl_resource *resource)
 			return;
 		}
 
-		if (surface->pending.buffer->type == WESTON_BUFFER_SHM) {
+		if (surface->pending.buffer_ref.buffer->type == WESTON_BUFFER_SHM) {
 			fd_clear(&surface->pending.acquire_fence_fd);
 			wl_resource_post_error(surface->synchronization_resource,
 				ZWP_LINUX_SURFACE_SYNCHRONIZATION_V1_ERROR_UNSUPPORTED_BUFFER,
@@ -5133,7 +4720,7 @@ surface_commit(struct wl_client *client, struct wl_resource *resource)
 	}
 
 	if (surface->pending.buffer_release_ref.buffer_release &&
-	    !surface->pending.buffer) {
+	    !surface->pending.buffer_ref.buffer) {
 		assert(surface->synchronization_resource);
 
 		wl_resource_post_error(surface->synchronization_resource,
@@ -5143,16 +4730,7 @@ surface_commit(struct wl_client *client, struct wl_resource *resource)
 		return;
 	}
 
-	if (sub) {
-		status = weston_subsurface_commit(sub);
-	} else {
-		status = WESTON_SURFACE_CLEAN;
-		wl_list_for_each(sub, &surface->subsurface_list, parent_link) {
-			if (sub->surface != surface)
-				status |= weston_subsurface_parent_commit(sub, 0);
-		}
-		status |= weston_surface_commit(surface);
-	}
+	status = weston_surface_commit(surface);
 
 	if (status & WESTON_SURFACE_DIRTY_SUBSURFACE_CONFIG)
 		surface->compositor->view_list_needs_rebuild = true;
@@ -5196,9 +4774,6 @@ surface_set_buffer_scale(struct wl_client *client,
 	surface->pending.buffer_viewport.buffer.scale = scale;
 	surface->pending.status |= WESTON_SURFACE_DIRTY_SIZE;
 }
-
-static struct weston_subsurface *
-weston_surface_to_subsurface(struct weston_surface *surface);
 
 static void
 surface_offset(struct wl_client *client,
@@ -5335,197 +4910,6 @@ static const struct wl_compositor_interface compositor_interface = {
 	compositor_create_region
 };
 
-static enum weston_surface_status
-weston_subsurface_commit_from_cache(struct weston_subsurface *sub)
-{
-	WESTON_TRACE_FUNC();
-	struct weston_surface *surface = sub->surface;
-	enum weston_surface_status status;
-
-	status = weston_surface_commit_state(surface, &sub->cached);
-	weston_buffer_reference(&sub->cached_buffer_ref, NULL,
-				BUFFER_WILL_NOT_BE_ACCESSED);
-
-	if (status & WESTON_SURFACE_DIRTY_SUBSURFACE_CONFIG)
-		weston_surface_commit_subsurface_order(surface);
-
-	weston_surface_schedule_repaint(surface);
-
-	sub->has_cached_data = 0;
-	return status;
-}
-
-static void
-weston_subsurface_commit_to_cache(struct weston_subsurface *sub)
-{
-	WESTON_TRACE_FUNC();
-	struct weston_surface *surface = sub->surface;
-
-	/*
-	 * If this commit would cause the surface to move by the
-	 * attach(dx, dy) parameters, the old damage region must be
-	 * translated to correspond to the new surface coordinate system
-	 * origin.
-	 */
-	if (surface->pending.status & WESTON_SURFACE_DIRTY_POS) {
-		pixman_region32_translate(&sub->cached.damage_surface,
-					  -surface->pending.buf_offset.c.x,
-					  -surface->pending.buf_offset.c.y);
-	}
-	pixman_region32_union(&sub->cached.damage_surface,
-			      &sub->cached.damage_surface,
-			      &surface->pending.damage_surface);
-	pixman_region32_clear(&surface->pending.damage_surface);
-
-	pixman_region32_union(&sub->cached.damage_buffer,
-			      &sub->cached.damage_buffer,
-			      &surface->pending.damage_buffer);
-	pixman_region32_clear(&surface->pending.damage_buffer);
-
-	sub->cached.render_intent = surface->pending.render_intent;
-	weston_color_profile_unref(sub->cached.color_profile);
-	sub->cached.color_profile =
-		weston_color_profile_ref(surface->pending.color_profile);
-
-	if (surface->pending.status & WESTON_SURFACE_DIRTY_BUFFER) {
-		weston_surface_state_set_buffer(&sub->cached,
-						surface->pending.buffer);
-		weston_buffer_reference(&sub->cached_buffer_ref,
-					surface->pending.buffer,
-					surface->pending.buffer ?
-						BUFFER_MAY_BE_ACCESSED :
-						BUFFER_WILL_NOT_BE_ACCESSED);
-		weston_presentation_feedback_discard_list(
-					&sub->cached.feedback_list);
-		/* zwp_surface_synchronization_v1.set_acquire_fence */
-		fd_move(&sub->cached.acquire_fence_fd,
-			&surface->pending.acquire_fence_fd);
-		/* zwp_surface_synchronization_v1.get_release */
-		weston_buffer_release_move(&sub->cached.buffer_release_ref,
-					   &surface->pending.buffer_release_ref);
-	}
-	sub->cached.desired_protection = surface->pending.desired_protection;
-	sub->cached.protection_mode = surface->pending.protection_mode;
-	assert(surface->pending.acquire_fence_fd == -1);
-	assert(surface->pending.buffer_release_ref.buffer_release == NULL);
-	sub->cached.buf_offset = weston_coord_surface_add(sub->cached.buf_offset,
-							  surface->pending.buf_offset);
-
-	sub->cached.buffer_viewport.buffer =
-		surface->pending.buffer_viewport.buffer;
-	sub->cached.buffer_viewport.surface =
-		surface->pending.buffer_viewport.surface;
-
-	weston_surface_state_set_buffer(&surface->pending, NULL);
-
-	surface->pending.buf_offset = weston_coord_surface(0, 0, surface);
-
-	pixman_region32_copy(&sub->cached.opaque, &surface->pending.opaque);
-
-	pixman_region32_copy(&sub->cached.input, &surface->pending.input);
-
-	wl_list_insert_list(&sub->cached.frame_callback_list,
-			    &surface->pending.frame_callback_list);
-	wl_list_init(&surface->pending.frame_callback_list);
-
-	wl_list_insert_list(&sub->cached.feedback_list,
-			    &surface->pending.feedback_list);
-	wl_list_init(&surface->pending.feedback_list);
-
-	sub->cached.status |= surface->pending.status;
-	surface->pending.status = WESTON_SURFACE_CLEAN;
-	sub->has_cached_data = 1;
-}
-
-static bool
-weston_subsurface_is_synchronized(struct weston_subsurface *sub)
-{
-	while (sub) {
-		if (sub->synchronized)
-			return true;
-
-		if (!sub->parent)
-			return false;
-
-		sub = weston_surface_to_subsurface(sub->parent);
-	}
-
-	return false;
-}
-
-static enum weston_surface_status
-weston_subsurface_commit(struct weston_subsurface *sub)
-{
-	struct weston_surface *surface = sub->surface;
-	enum weston_surface_status status = WESTON_SURFACE_CLEAN;
-	struct weston_subsurface *tmp;
-
-	/* Recursive check for effectively synchronized. */
-	if (weston_subsurface_is_synchronized(sub)) {
-		weston_subsurface_commit_to_cache(sub);
-	} else {
-		if (sub->has_cached_data) {
-			/* flush accumulated state from cache */
-			weston_subsurface_commit_to_cache(sub);
-			status |= weston_subsurface_commit_from_cache(sub);
-		} else {
-			status |= weston_surface_commit(surface);
-		}
-
-		wl_list_for_each(tmp, &surface->subsurface_list, parent_link) {
-			if (tmp->surface != surface)
-				status |= weston_subsurface_parent_commit(tmp, 0);
-		}
-	}
-
-	return status;
-}
-
-static enum weston_surface_status
-weston_subsurface_synchronized_commit(struct weston_subsurface *sub)
-{
-	struct weston_surface *surface = sub->surface;
-	enum weston_surface_status status = WESTON_SURFACE_CLEAN;
-	struct weston_subsurface *tmp;
-
-	/* From now on, commit_from_cache the whole sub-tree, regardless of
-	 * the synchronized mode of each child. This sub-surface or some
-	 * of its ancestors were synchronized, so we are synchronized
-	 * all the way down.
-	 */
-
-	if (sub->has_cached_data)
-		status |= weston_subsurface_commit_from_cache(sub);
-
-	wl_list_for_each(tmp, &surface->subsurface_list, parent_link) {
-		if (tmp->surface != surface)
-			status |= weston_subsurface_parent_commit(tmp, 1);
-	}
-
-	return status;
-}
-
-static enum weston_surface_status
-weston_subsurface_parent_commit(struct weston_subsurface *sub,
-				int parent_is_synchronized)
-{
-	enum weston_surface_status status = WESTON_SURFACE_CLEAN;
-	struct weston_view *view;
-
-	if (sub->position.changed) {
-		wl_list_for_each(view, &sub->surface->views, surface_link)
-			weston_view_set_rel_position(view,
-						     sub->position.offset);
-
-		sub->position.changed = false;
-	}
-
-	if (parent_is_synchronized || sub->synchronized)
-		status = weston_subsurface_synchronized_commit(sub);
-
-	return status;
-}
-
 static int
 subsurface_get_label(struct weston_surface *surface, char *buf, size_t len)
 {
@@ -5578,7 +4962,7 @@ subsurface_committed(struct weston_surface *surface,
 	}
 }
 
-static struct weston_subsurface *
+struct weston_subsurface *
 weston_surface_to_subsurface(struct weston_surface *surface)
 {
 	if (surface->committed == subsurface_committed)
@@ -5884,8 +5268,10 @@ subsurface_set_sync(struct wl_client *client, struct wl_resource *resource)
 {
 	struct weston_subsurface *sub = wl_resource_get_user_data(resource);
 
-	if (sub)
-		sub->synchronized = 1;
+	if (!sub)
+		return;
+
+	weston_subsurface_set_synchronized(sub, true);
 }
 
 static void
@@ -5893,13 +5279,10 @@ subsurface_set_desync(struct wl_client *client, struct wl_resource *resource)
 {
 	struct weston_subsurface *sub = wl_resource_get_user_data(resource);
 
-	if (sub && sub->synchronized) {
-		sub->synchronized = 0;
+	if (!sub)
+		return;
 
-		/* If sub became effectively desynchronized, flush. */
-		if (!weston_subsurface_is_synchronized(sub))
-			weston_subsurface_synchronized_commit(sub);
-	}
+	weston_subsurface_set_synchronized(sub, false);
 }
 
 static void
@@ -6015,8 +5398,6 @@ weston_subsurface_destroy(struct weston_subsurface *sub)
 			weston_subsurface_unlink_parent(sub);
 
 		weston_surface_state_fini(&sub->cached);
-		weston_buffer_reference(&sub->cached_buffer_ref, NULL,
-					BUFFER_WILL_NOT_BE_ACCESSED);
 
 		sub->surface->committed = NULL;
 		sub->surface->committed_private = NULL;
@@ -6067,8 +5448,8 @@ weston_subsurface_create(uint32_t id, struct weston_surface *surface,
 	weston_subsurface_link_surface(sub, surface);
 	weston_subsurface_link_parent(sub, parent);
 	weston_surface_state_init(surface, &sub->cached);
-	sub->cached_buffer_ref.buffer = NULL;
-	sub->synchronized = 1;
+	sub->synchronized = true;
+	sub->effectively_synchronized = true;
 
 	return sub;
 }

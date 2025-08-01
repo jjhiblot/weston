@@ -1669,8 +1669,7 @@ struct weston_surface_state {
 	enum weston_surface_status status;
 
 	/* wl_surface.attach */
-	struct weston_buffer *buffer;
-	struct wl_listener buffer_destroy_listener;
+	struct weston_buffer_reference buffer_ref;
 
 	struct weston_coord_surface buf_offset;
 
@@ -1906,11 +1905,10 @@ struct weston_subsurface {
 		bool changed;
 	} position;
 
-	int has_cached_data;
 	struct weston_surface_state cached;
-	struct weston_buffer_reference cached_buffer_ref;
 
-	int synchronized;
+	bool synchronized;
+	bool effectively_synchronized;
 
 	/* Used for constructing the view tree */
 	struct wl_list unused_views;

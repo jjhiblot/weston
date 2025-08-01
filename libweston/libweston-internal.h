@@ -737,4 +737,35 @@ void
 weston_output_copy_native_mode(struct weston_output *output,
 			       struct weston_mode *mode);
 
+static inline void
+region_init_infinite(pixman_region32_t *region)
+{
+	pixman_region32_init_rect(region, INT32_MIN, INT32_MIN,
+				  UINT32_MAX, UINT32_MAX);
+}
+
+struct weston_subsurface *
+weston_surface_to_subsurface(struct weston_surface *surface);
+
+void
+weston_presentation_feedback_discard_list(struct wl_list *list);
+
+void
+weston_surface_update_size(struct weston_surface *surface);
+
+/* Surface state helpers from surface-state.c */
+
+enum weston_surface_status
+weston_surface_commit(struct weston_surface *surface);
+
+void
+weston_subsurface_set_synchronized(struct weston_subsurface *sub, bool sync);
+
+void
+weston_surface_state_init(struct weston_surface *surface,
+			  struct weston_surface_state *state);
+
+void
+weston_surface_state_fini(struct weston_surface_state *state);
+
 #endif
