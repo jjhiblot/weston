@@ -2074,7 +2074,9 @@ weston_view_set_position(struct weston_view *view,
 			 struct weston_coord_global pos)
 {
 	assert(view->surface->committed != subsurface_committed);
-	assert(!view->geometry.parent);
+
+	if (view->geometry.parent)
+		return;
 
 	if (view->geometry.pos_offset.x == pos.c.x &&
 	    view->geometry.pos_offset.y == pos.c.y)
