@@ -124,10 +124,8 @@ cmlcms_color_transform_destroy(struct cmlcms_color_transform *xform)
 	wl_list_remove(&xform->link);
 
 	cmsFreeToneCurveTriple(xform->pre_curve);
-
-	cmsDeleteTransform(xform->cmap_3dlut);
-
 	cmsFreeToneCurveTriple(xform->post_curve);
+	cmlcms_color_transform_sampler_fini(&xform->sampler);
 
 	if (xform->lcms_ctx)
 		cmsDeleteContext(xform->lcms_ctx);
@@ -392,6 +390,30 @@ merge_curvesets(cmsPipeline **lut, cmsContext context_id)
 	return modified;
 }
 
+static void
+linear_curvesets_to_matrices(cmsPipeline **lut, cmsContext context_id)
+{
+	cmsPipeline *pipe;
+	cmsStage *elem;
+	cmsStage *matrix;
+
+	pipe = cmsPipelineAlloc(context_id, 3, 3);
+	abort_oom_if_null(pipe);
+
+	elem = cmsPipelineGetPtrToFirstStage(*lut);
+	for (; elem; elem = cmsStageNext(elem)) {
+		matrix = lcms_matrix_stage_from_curve(context_id, elem);
+		if (matrix) {
+			cmsPipelineInsertStage(pipe, cmsAT_END, matrix);
+		} else {
+			cmsPipelineInsertStage(pipe, cmsAT_END, cmsStageDup(elem));
+		}
+	}
+
+	cmsPipelineFree(*lut);
+	*lut = pipe;
+}
+
 static const struct weston_color_tf_info *
 lcms_curve_matches_any_tf(struct weston_compositor *compositor,
 			  uint32_t lcms_curve_type, bool clamped_input,
@@ -450,20 +472,26 @@ init_curve_from_type_1(struct weston_compositor *compositor,
 	tf_info = lcms_curve_matches_any_tf(compositor, 1, clamped_input, type_1_params);
 	if (tf_info) {
 		curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
-		enumerated->tf = tf_info;
+		enumerated->tf = (struct weston_color_transfer_function){
+			.info = tf_info,
+			.params = {}
+		};
 		enumerated->tf_direction = WESTON_FORWARD_TF;
 		return true;
 	}
 
-	/* This is a pure power-law with custom exp. If clamped_input == false,
-	 * this matches WESTON_TF_POWER (parametric TF that is not clamped). */
-	if (!clamped_input) {
+	/* This is a pure power-law with custom exp. If clamped_input == false
+	 * and all channels behave the same, this matches WESTON_TF_POWER. */
+	if (!clamped_input &&
+	    type_1_params[0][0] == type_1_params[1][0] &&
+	    type_1_params[0][0] == type_1_params[2][0]) {
+		tf_info = weston_color_tf_info_from(compositor, WESTON_TF_POWER);
 		curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
-		enumerated->tf = weston_color_tf_info_from(compositor,
-							   WESTON_TF_POWER);
+		enumerated->tf = (struct weston_color_transfer_function){
+			.info = tf_info,
+			.params = { type_1_params[0][0] }
+		};
 		enumerated->tf_direction = WESTON_FORWARD_TF;
-		for (i = 0; i < 3; i++)
-			enumerated->params[i][0] = type_1_params[i][0];
 		return true;
 	}
 
@@ -519,29 +547,35 @@ init_curve_from_type_1_inverse(struct weston_compositor *compositor,
 	tf_info = lcms_curve_matches_any_tf(compositor, 1, clamped_input, type_1_params);
 	if (tf_info) {
 		curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
-		enumerated->tf = tf_info;
+		enumerated->tf = (struct weston_color_transfer_function){
+			.info = tf_info,
+			.params = {}
+		};
 		enumerated->tf_direction = WESTON_INVERSE_TF;
 		return true;
 	}
 
 	/* This is the inverse of a pure power-law with custom exp. If
-	 * clamped_input == false, this matches WESTON_TF_POWER (parametric TF
-	 * that is not clamped). */
-	if (!clamped_input) {
-		curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
-		enumerated->tf = weston_color_tf_info_from(compositor,
-							   WESTON_TF_POWER);
-		enumerated->tf_direction = WESTON_INVERSE_TF;
-		for (i = 0; i < 3; i++) {
-			g = type_1_params[i][0];
-			if (g == 0.0f) {
-				err_msg = "WARNING: xform has a LittleCMS type -1 curve " \
-					  "(inverse of pure power-law) with exponent 1 " \
-					  "divided by 0, which is invalid";
-				goto err;
-			}
-			enumerated->params[i][0] = g;
+	 * clamped_input == false and all channels behave the same,
+	 * this matches WESTON_TF_POWER. */
+	if (!clamped_input &&
+	    type_1_params[0][0] == type_1_params[1][0] &&
+	    type_1_params[0][0] == type_1_params[2][0]) {
+		if (type_1_params[0][0] == 0.0f) {
+			err_msg = "WARNING: xform has a LittleCMS type -1 curve " \
+				  "(inverse of pure power-law) with exponent 1 " \
+				  "divided by 0, which is invalid";
+			goto err;
 		}
+
+		tf_info = weston_color_tf_info_from(compositor, WESTON_TF_POWER);
+		curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
+		enumerated->tf = (struct weston_color_transfer_function){
+			.info = tf_info,
+			.params = { type_1_params[0][0] }
+		};
+		enumerated->tf_direction = WESTON_INVERSE_TF;
+		return true;
 	}
 
 	/* Inverse of pure power-law with custom exp and clamped_input. We don't
@@ -614,7 +648,10 @@ init_curve_from_type_4(struct weston_compositor *compositor,
 	tf_info = lcms_curve_matches_any_tf(compositor, 4, clamped_input, type_4_params);
 	if (tf_info) {
 		curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
-		enumerated->tf = tf_info;
+		enumerated->tf = (struct weston_color_transfer_function){
+			.info = tf_info,
+			.params = {}
+		};
 		enumerated->tf_direction = WESTON_FORWARD_TF;
 		return true;
 	}
@@ -694,7 +731,10 @@ init_curve_from_type_4_inverse(struct weston_compositor *compositor,
 	tf_info = lcms_curve_matches_any_tf(compositor, 4, clamped_input, type_4_params);
 	if (tf_info) {
 		curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
-		enumerated->tf = tf_info;
+		enumerated->tf = (struct weston_color_transfer_function){
+			.info = tf_info,
+			.params = {}
+		};
 		enumerated->tf_direction = WESTON_INVERSE_TF;
 		return true;
 	}
@@ -794,11 +834,6 @@ err:
 	return false;
 }
 
-enum color_transform_step {
-	PRE_CURVE,
-	POST_CURVE,
-};
-
 static bool
 translate_curve_element_parametric(struct cmlcms_color_transform *xform,
 				   _cmsStageToneCurvesData *trc_data,
@@ -811,11 +846,11 @@ translate_curve_element_parametric(struct cmlcms_color_transform *xform,
 	bool clamped_input;
 	bool ret;
 
-	switch(step) {
-	case PRE_CURVE:
+	switch (step) {
+	case STEP_PRE_CURVE:
 		curve = &xform->base.pre_curve;
 		break;
-	case POST_CURVE:
+	case STEP_POST_CURVE:
 		curve = &xform->base.post_curve;
 		break;
 	default:
@@ -866,13 +901,13 @@ translate_curve_element_LUT(struct cmlcms_color_transform *xform,
 	cmsToneCurve **stash;
 	unsigned i;
 
-	switch(step) {
-	case PRE_CURVE:
+	switch (step) {
+	case STEP_PRE_CURVE:
 		curve = &xform->base.pre_curve;
 		curve->u.lut_3x1d.fill_in = cmlcms_fill_in_pre_curve;
 		stash = xform->pre_curve;
 		break;
-	case POST_CURVE:
+	case STEP_POST_CURVE:
 		curve = &xform->base.post_curve;
 		curve->u.lut_3x1d.fill_in = cmlcms_fill_in_post_curve;
 		stash = xform->post_curve;
@@ -959,8 +994,9 @@ translate_pipeline(struct cmlcms_color_transform *xform, const cmsPipeline *lut)
 	if (!elem)
 		return true;
 
-	if (cmsStageType(elem) == cmsSigCurveSetElemType) {
-		if (!translate_curve_element(xform, elem, PRE_CURVE))
+	if (cmsStageType(elem) == cmsSigCurveSetElemType &&
+	    (xform->allowed.steps & STEP_PRE_CURVE)) {
+		if (!translate_curve_element(xform, elem, STEP_PRE_CURVE))
 			return false;
 
 		elem = cmsStageNext(elem);
@@ -969,7 +1005,8 @@ translate_pipeline(struct cmlcms_color_transform *xform, const cmsPipeline *lut)
 	if (!elem)
 		return true;
 
-	if (cmsStageType(elem) == cmsSigMatrixElemType) {
+	if (cmsStageType(elem) == cmsSigMatrixElemType &&
+	    (xform->allowed.steps & STEP_MAPPING)) {
 		if (!translate_matrix_element(&xform->base.mapping, elem))
 			return false;
 
@@ -979,8 +1016,9 @@ translate_pipeline(struct cmlcms_color_transform *xform, const cmsPipeline *lut)
 	if (!elem)
 		return true;
 
-	if (cmsStageType(elem) == cmsSigCurveSetElemType) {
-		if (!translate_curve_element(xform, elem, POST_CURVE))
+	if (cmsStageType(elem) == cmsSigCurveSetElemType &&
+	    (xform->allowed.steps & STEP_POST_CURVE)) {
+		if (!translate_curve_element(xform, elem, STEP_POST_CURVE))
 			return false;
 
 		elem = cmsStageNext(elem);
@@ -996,6 +1034,8 @@ WESTON_EXPORT_FOR_TESTS void
 lcms_optimize_pipeline(cmsPipeline **lut, cmsContext context_id)
 {
 	bool cont_opt;
+
+	linear_curvesets_to_matrices(lut, context_id);
 
 	/**
 	 * This optimization loop will delete identity stages. Deleting
@@ -1256,20 +1296,69 @@ lcms_xform_error_logger(cmsContext context_id,
 		   text);
 }
 
-static bool
-xform_realize_chain(struct cmlcms_color_transform *xform)
+static cmsHTRANSFORM
+xform_realize_icc_chain(struct cmlcms_color_transform *xform,
+			struct lcmsProfilePtr *chain,
+			size_t chain_len,
+			const struct weston_render_intent_info *render_intent,
+			struct color_transform_steps_mask allowed)
 {
 	struct weston_color_manager_lcms *cm = to_cmlcms(xform->base.cm);
-	struct cmlcms_color_profile *output_profile = xform->search_key.output_profile;
-	const struct weston_render_intent_info *render_intent;
-	struct lcmsProfilePtr chain[5];
-	unsigned chain_len = 0;
-	struct lcmsProfilePtr extra = { NULL };
+	cmsHTRANSFORM icc_chain;
 	cmsUInt32Number dwFlags;
 
-	weston_assert_uint32_eq(cm->base.compositor, output_profile->type, CMLCMS_PROFILE_TYPE_ICC);
-	if (xform->search_key.input_profile) {
-		weston_assert_uint32_eq(cm->base.compositor, xform->search_key.input_profile->type,
+	weston_assert_ptr_not_null(cm->base.compositor, render_intent);
+
+	/**
+	 * Binding to our LittleCMS plug-in occurs here.
+	 * If you want to disable the plug-in while debugging,
+	 * replace &transform_plugin with NULL.
+	 */
+	xform->allowed = allowed;
+	weston_assert_ptr_null(cm->base.compositor, xform->lcms_ctx);
+	xform->lcms_ctx = cmsCreateContext(&transform_plugin, xform);
+	abort_oom_if_null(xform->lcms_ctx);
+	cmsSetLogErrorHandlerTHR(xform->lcms_ctx, lcms_xform_error_logger);
+
+	/* transform_factory() is invoked by this call. */
+	dwFlags = render_intent->bps ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0;
+	icc_chain = cmsCreateMultiprofileTransformTHR(xform->lcms_ctx,
+						      from_lcmsProfilePtr_array(chain),
+						      chain_len,
+						      TYPE_RGB_FLT,
+						      TYPE_RGB_FLT,
+						      render_intent->lcms_intent,
+						      dwFlags);
+	if (!icc_chain) {
+		cmsDeleteContext(xform->lcms_ctx);
+		xform->lcms_ctx = NULL;
+
+		return NULL;
+	}
+
+	/* Blend-to-output should always have valid steps. */
+	if (xform->search_key.category == CMLCMS_CATEGORY_BLEND_TO_OUTPUT)
+		weston_assert_true(cm->base.compositor, xform->base.steps_valid);
+
+	return icc_chain;
+}
+
+static bool
+init_icc_to_icc_chain(struct cmlcms_color_transform *xform)
+{
+	struct weston_color_manager_lcms *cm = to_cmlcms(xform->base.cm);
+	struct cmlcms_color_profile *in_prof = xform->search_key.input_profile;
+	struct cmlcms_color_profile *out_prof = xform->search_key.output_profile;
+	const struct weston_render_intent_info *render_intent;
+	struct color_transform_steps_mask allowed = {
+		STEP_PRE_CURVE | STEP_MAPPING | STEP_POST_CURVE
+	};
+	struct lcmsProfilePtr chain[5];
+	unsigned chain_len = 0;
+
+	weston_assert_uint32_eq(cm->base.compositor, out_prof->type, CMLCMS_PROFILE_TYPE_ICC);
+	if (in_prof) {
+		weston_assert_uint32_eq(cm->base.compositor, in_prof->type,
 					CMLCMS_PROFILE_TYPE_ICC);
 	}
 
@@ -1287,65 +1376,46 @@ xform_realize_chain(struct cmlcms_color_transform *xform)
 
 	switch (xform->search_key.category) {
 	case CMLCMS_CATEGORY_INPUT_TO_BLEND:
-		chain[chain_len++] = xform->search_key.input_profile->icc.profile;
-		chain[chain_len++] = output_profile->icc.profile;
-		chain[chain_len++] = output_profile->extract.eotf;
+		chain[chain_len++] = in_prof->icc.profile;
+		chain[chain_len++] = out_prof->icc.profile;
+		chain[chain_len++] = out_prof->extract.eotf;
 		break;
 	case CMLCMS_CATEGORY_BLEND_TO_OUTPUT:
-		chain[chain_len++] = output_profile->extract.inv_eotf;
-		if (output_profile->extract.vcgt.p)
-			chain[chain_len++] = output_profile->extract.vcgt;
+		chain[chain_len++] = out_prof->extract.inv_eotf;
+		if (out_prof->extract.vcgt.p)
+			chain[chain_len++] = out_prof->extract.vcgt;
 
 		/* Render intent does not apply here, but need to set something. */
 		render_intent = weston_render_intent_info_from(cm->base.compositor,
 							       WESTON_RENDER_INTENT_ABSOLUTE);
 		break;
 	case CMLCMS_CATEGORY_INPUT_TO_OUTPUT:
-		chain[chain_len++] = xform->search_key.input_profile->icc.profile;
-		chain[chain_len++] = output_profile->icc.profile;
-		if (output_profile->extract.vcgt.p)
-			chain[chain_len++] = output_profile->extract.vcgt;
+		chain[chain_len++] = in_prof->icc.profile;
+		chain[chain_len++] = out_prof->icc.profile;
+		if (out_prof->extract.vcgt.p)
+			chain[chain_len++] = out_prof->extract.vcgt;
 		break;
 	}
 
 	assert(chain_len <= ARRAY_LENGTH(chain));
-	weston_assert_ptr_not_null(cm->base.compositor, render_intent);
 
-	/**
-	 * Binding to our LittleCMS plug-in occurs here.
-	 * If you want to disable the plug-in while debugging,
-	 * replace &transform_plugin with NULL.
-	 */
-	xform->lcms_ctx = cmsCreateContext(&transform_plugin, xform);
-	abort_oom_if_null(xform->lcms_ctx);
-	cmsSetLogErrorHandlerTHR(xform->lcms_ctx, lcms_xform_error_logger);
+	weston_assert_ptr_null(cm->base.compositor, xform->sampler.icc_chain);
+	xform->sampler.icc_chain = xform_realize_icc_chain(xform, chain, chain_len,
+							   render_intent, allowed);
+	if (!xform->sampler.icc_chain)
+		return false;
 
-	weston_assert_ptr_null(cm->base.compositor, xform->cmap_3dlut);
-	/* transform_factory() is invoked by this call. */
-	dwFlags = render_intent->bps ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0;
-	xform->cmap_3dlut = cmsCreateMultiprofileTransformTHR(xform->lcms_ctx,
-							      from_lcmsProfilePtr_array(chain),
-							      chain_len,
-							      TYPE_RGB_FLT,
-							      TYPE_RGB_FLT,
-							      render_intent->lcms_intent,
-							      dwFlags);
-	cmsCloseProfile(extra.p);
-
-	if (!xform->cmap_3dlut)
-		goto failed;
-
-	/* Blend-to-output should always have valid steps. */
-	if (xform->search_key.category == CMLCMS_CATEGORY_BLEND_TO_OUTPUT)
-		weston_assert_true(cm->base.compositor, xform->base.steps_valid);
-
+	xform->sampler.element_mask |= CMLCMS_SAMPLER_ICC_CHAIN;
 	return true;
+}
 
-failed:
-	cmsDeleteContext(xform->lcms_ctx);
-	xform->lcms_ctx = NULL;
-
-	return false;
+static void
+weston_color_curve_enum_set_from_params(struct weston_color_curve_enum *ecurve,
+					const struct weston_color_profile_params *p,
+					enum weston_tf_direction dir)
+{
+	ecurve->tf = p->tf;
+	ecurve->tf_direction = dir;
 }
 
 static void
@@ -1353,23 +1423,21 @@ weston_color_curve_set_from_params(struct weston_color_curve *curve,
 				   const struct weston_color_profile_params *p,
 				   enum weston_tf_direction dir)
 {
-	unsigned i;
-
 	curve->type = WESTON_COLOR_CURVE_TYPE_ENUM;
-	curve->u.enumerated.tf = p->tf_info;
-	curve->u.enumerated.tf_direction = dir;
-
-	for (i = 0; i < 3; i++)
-		ARRAY_COPY(curve->u.enumerated.params[i], p->tf_params);
+	weston_color_curve_enum_set_from_params(&curve->u.enumerated, p, dir);
 }
 
 static void
 weston_color_mapping_set_from_m4f(struct weston_color_mapping *mapping,
 				  struct weston_mat4f mat)
 {
-	mapping->type = WESTON_COLOR_MAPPING_TYPE_MATRIX;
-	mapping->u.mat.matrix = weston_m3f_from_m4f_xyz(mat);
-	mapping->u.mat.offset = weston_v3f_from_v4f_xyz(mat.col[3]);
+	if (matrix_is_identity(mat, MATRIX_PRECISION_BITS)) {
+		mapping->type = WESTON_COLOR_MAPPING_TYPE_IDENTITY;
+	} else {
+		mapping->type = WESTON_COLOR_MAPPING_TYPE_MATRIX;
+		mapping->u.mat.matrix = weston_m3f_from_m4f_xyz(mat);
+		mapping->u.mat.offset = weston_v3f_from_v4f_xyz(mat.col[3]);
+	}
 }
 
 static bool
@@ -1595,6 +1663,269 @@ init_parametric_to_parametric(struct cmlcms_color_transform *xform)
 	return true;
 }
 
+static cmsCIExyY
+lcms_xyY_from(struct weston_CIExy p)
+{
+	return (cmsCIExyY){ p.x, p.y, 1.0f };
+}
+
+/** Create LittleCMS profile for an optical space
+ *
+ * \param cm The color manager, for the LittleCMS context.
+ * \param gm The primaries and the white point.
+ * \param rel_black_level The relative black level, when white maximum
+ * luminance is 1.0.
+ *
+ * \return A LittleCMS RGB Display profile where the transfer characteristic
+ * is linear from rel_black_level to 1.0.
+ */
+static struct lcmsProfilePtr
+optical_profile(struct weston_color_manager_lcms *cm,
+		const struct weston_color_gamut *gm,
+		float rel_black_level)
+{
+	cmsCIExyY wp = lcms_xyY_from(gm->white_point);
+	cmsCIExyYTRIPLE prim = {
+		lcms_xyY_from(gm->primary[0]),
+		lcms_xyY_from(gm->primary[1]),
+		lcms_xyY_from(gm->primary[2])
+	};
+	cmsHPROFILE hnd;
+	cmsToneCurve *trc[3];
+	cmsFloat32Number points[2] = { rel_black_level, 1.0f };
+
+	trc[2] = trc[1] = trc[0] =
+		cmsBuildTabulatedToneCurveFloat(cm->lcms_ctx, 2, points);
+	abort_oom_if_null(trc[0]);
+
+	hnd = cmsCreateRGBProfileTHR(cm->lcms_ctx, &wp, &prim, trc);
+	weston_assert_ptr_not_null(cm->base.compositor, hnd);
+
+	cmsFreeToneCurve(trc[0]);
+	return (struct lcmsProfilePtr){ hnd };
+}
+
+enum matrix_order {
+	/** Add new matrix to the right of the existing matrix. */
+	MATRIX_PREPEND,
+	/** Add new matrix to the left of the existing matrix. */
+	MATRIX_APPEND,
+};
+
+static void
+patch_color_mapping_matrix(struct weston_color_mapping *mapping,
+			   struct weston_mat4f M, enum matrix_order order)
+{
+	struct weston_mat4f cmap;
+	struct weston_color_mapping_matrix *mapmat = NULL;
+
+	switch (mapping->type) {
+	case WESTON_COLOR_MAPPING_TYPE_IDENTITY:
+		weston_color_mapping_set_from_m4f(mapping, M);
+		return;
+	case WESTON_COLOR_MAPPING_TYPE_MATRIX:
+		mapmat = &mapping->u.mat;
+		break;
+	}
+
+	cmap = weston_m4f_from_m3f_v3f(mapmat->matrix, mapmat->offset);
+	switch (order) {
+	case MATRIX_PREPEND:
+		cmap = weston_m4f_mul_m4f(cmap, M);
+		break;
+	case MATRIX_APPEND:
+		cmap = weston_m4f_mul_m4f(M, cmap);
+		break;
+	}
+
+	weston_color_mapping_set_from_m4f(mapping, cmap);
+}
+
+static bool
+init_icc_to_parametric(struct cmlcms_color_transform *xform)
+{
+	struct weston_color_manager_lcms *cm = to_cmlcms(xform->base.cm);
+	struct cmlcms_color_profile *in_prof = xform->search_key.input_profile;
+	struct cmlcms_color_profile *out_prof = xform->search_key.output_profile;
+	const struct weston_color_profile_params *out = out_prof->params;
+	const struct weston_render_intent_info *render_intent;
+	struct color_transform_steps_mask allowed = {
+		STEP_PRE_CURVE | STEP_MAPPING
+	};
+	struct lcmsProfilePtr chain[2];
+	cmsHTRANSFORM icc_chain;
+	struct weston_mat4f M;
+	float v;
+
+	weston_assert_uint32_eq(cm->base.compositor, in_prof->type, CMLCMS_PROFILE_TYPE_ICC);
+	weston_assert_uint32_eq(cm->base.compositor, out_prof->type, CMLCMS_PROFILE_TYPE_PARAMS);
+
+	render_intent = xform->search_key.render_intent;
+
+	/*
+	 * The ICC chain converts input device RGB to optical output RGB
+	 * with relative luminance. The input reference luminance
+	 * is 1.0, and implicitly it is also the input peak luminance.
+	 * The TRC adds target_min_luminance as necessary, meaning that
+	 * optical output RGB 0,0,0 corresponds to target_min_luminance.
+	 * Optical output RGB 1,1,1 corresponds to reference white luminance.
+	 */
+	chain[0] = in_prof->icc.profile;
+	chain[1] = optical_profile(cm, &out->primaries,
+				   out->target_min_luminance / out->reference_white_luminance);
+
+	icc_chain = xform_realize_icc_chain(xform, chain, 2, render_intent, allowed);
+	cmsCloseProfile(chain[1].p);
+	if (!icc_chain)
+		return false;
+
+	/* Map [0, 1] to output [target_min, reference]. */
+	v = out->reference_white_luminance - out->target_min_luminance;
+	M = weston_m4f_scaling(v, v, v);
+	v = out->target_min_luminance; /* applied below */
+
+	/* Convert cd/m² to output [0, 1]. */
+	v -= out->min_luminance;
+	M = weston_m4f_mul_m4f(weston_m4f_translation(v, v, v), M);
+	v = 1.0f / (out->max_luminance - out->min_luminance);
+	M = weston_m4f_mul_m4f(weston_m4f_scaling(v, v, v), M);
+
+	/* TODO: Dynamic range adjustment */
+
+	if (xform->base.steps_valid) {
+		cmsDeleteTransform(icc_chain);
+
+		weston_assert_uint32_eq(cm->base.compositor,
+					xform->base.post_curve.type,
+					WESTON_COLOR_CURVE_TYPE_IDENTITY);
+
+		patch_color_mapping_matrix(&xform->base.mapping, M, MATRIX_APPEND);
+
+		if (xform->search_key.category == CMLCMS_CATEGORY_INPUT_TO_OUTPUT) {
+			weston_color_curve_set_from_params(&xform->base.post_curve,
+							   out, WESTON_INVERSE_TF);
+		}
+	} else {
+		/* Set up the 3D LUT fallback. */
+
+		xform->sampler.icc_chain = icc_chain;
+		xform->sampler.element_mask = CMLCMS_SAMPLER_ICC_CHAIN;
+
+		if (!matrix_is_identity(M, MATRIX_PRECISION_BITS)) {
+			xform->sampler.lin2_matrix = weston_m3f_from_m4f_xyz(M);
+			xform->sampler.lin2_offset = weston_v3f_from_v4f_xyz(M.col[3]);
+			xform->sampler.element_mask |= CMLCMS_SAMPLER_LIN2;
+		}
+
+		if (xform->search_key.category == CMLCMS_CATEGORY_INPUT_TO_OUTPUT) {
+			weston_color_curve_enum_set_from_params(&xform->sampler.curve2,
+								out, WESTON_INVERSE_TF);
+			xform->sampler.element_mask |= CMLCMS_SAMPLER_CURVE2;
+		}
+	}
+
+	return true;
+}
+
+static bool
+init_parametric_to_icc(struct cmlcms_color_transform *xform)
+{
+	struct weston_color_manager_lcms *cm = to_cmlcms(xform->base.cm);
+	struct cmlcms_color_profile *in_prof = xform->search_key.input_profile;
+	struct cmlcms_color_profile *out_prof = xform->search_key.output_profile;
+	const struct weston_color_profile_params *in = in_prof->params;
+	const struct weston_render_intent_info *render_intent;
+	struct color_transform_steps_mask allowed = {
+		STEP_MAPPING | STEP_POST_CURVE
+	};
+	struct lcmsProfilePtr optical_prof;
+	struct lcmsProfilePtr chain[5];
+	cmsHTRANSFORM icc_chain;
+	unsigned chain_len = 0;
+	struct weston_mat4f M;
+	float v;
+
+	weston_assert_uint32_eq(cm->base.compositor, in_prof->type, CMLCMS_PROFILE_TYPE_PARAMS);
+	weston_assert_uint32_eq(cm->base.compositor, out_prof->type, CMLCMS_PROFILE_TYPE_ICC);
+
+	render_intent = xform->search_key.render_intent;
+
+	/*
+	 * Pre-curve shall have EOTF to convert electrical device RGB to
+	 * min-max relative optical device RGB.
+	 */
+
+	/* TODO: Dynamic range adjustment */
+
+	/* Convert input [0, 1] to cd/m² */
+	v = in->max_luminance - in->min_luminance;
+	M = weston_m4f_scaling(v, v, v);
+	v = in->min_luminance; /* applied below */
+
+	/* Map input [target_min_luminance, reference] to [0, 1] */
+	v -= in->target_min_luminance;
+	M = weston_m4f_mul_m4f(weston_m4f_translation(v, v, v), M);
+	v = 1.0f / (in->reference_white_luminance - in->target_min_luminance);
+	M = weston_m4f_mul_m4f(weston_m4f_scaling(v, v, v), M);
+
+	/* The above is the input to the ICC chain. */
+	optical_prof = optical_profile(cm, &in->primaries,
+				       in->target_min_luminance / in->reference_white_luminance);
+
+	/* see init_icc_to_icc_chain() */
+	chain[chain_len++] = optical_prof;
+	switch (xform->search_key.category) {
+	case CMLCMS_CATEGORY_INPUT_TO_BLEND:
+		chain[chain_len++] = out_prof->icc.profile;
+		chain[chain_len++] = out_prof->extract.eotf;
+		break;
+	case CMLCMS_CATEGORY_INPUT_TO_OUTPUT:
+		chain[chain_len++] = out_prof->icc.profile;
+		if (out_prof->extract.vcgt.p)
+			chain[chain_len++] = out_prof->extract.vcgt;
+		break;
+	case CMLCMS_CATEGORY_BLEND_TO_OUTPUT:
+		weston_assert_not_reached(xform->base.cm->compositor,
+					  "blend-to-output handled elsewhere");
+	}
+
+	assert(chain_len <= ARRAY_LENGTH(chain));
+
+	icc_chain = xform_realize_icc_chain(xform, chain, chain_len, render_intent, allowed);
+	cmsCloseProfile(optical_prof.p);
+	if (!icc_chain)
+		return false;
+
+	if (xform->base.steps_valid) {
+		weston_assert_uint32_eq(cm->base.compositor,
+					xform->base.pre_curve.type,
+					WESTON_COLOR_CURVE_TYPE_IDENTITY);
+
+		weston_color_curve_set_from_params(&xform->base.pre_curve,
+						   in, WESTON_FORWARD_TF);
+		patch_color_mapping_matrix(&xform->base.mapping, M, MATRIX_PREPEND);
+
+		cmsDeleteTransform(icc_chain);
+	} else {
+		/* Set up the 3D LUT fallback. */
+
+		weston_color_curve_enum_set_from_params(&xform->sampler.curve1,
+							in, WESTON_FORWARD_TF);
+		xform->sampler.element_mask = CMLCMS_SAMPLER_CURVE1;
+
+		if (!matrix_is_identity(M, MATRIX_PRECISION_BITS)) {
+			xform->sampler.lin1_matrix = weston_m3f_from_m4f_xyz(M);
+			xform->sampler.lin1_offset = weston_v3f_from_v4f_xyz(M.col[3]);
+			xform->sampler.element_mask |= CMLCMS_SAMPLER_LIN1;
+		}
+
+		xform->sampler.icc_chain = icc_chain;
+		xform->sampler.element_mask |= CMLCMS_SAMPLER_ICC_CHAIN;
+	}
+
+	 return true;
+ }
+
 enum cmlcms_color_transform_type {
 	CMLCMS_BLEND_TO_ICC   = 0x0,
 	CMLCMS_BLEND_TO_PARAM = 0x1,
@@ -1670,13 +2001,37 @@ cmlcms_color_transform_recipe_string(const struct cmlcms_color_transform_recipe 
 	return str;
 }
 
+char *
+cmlcms_color_sampler_string(int indent,
+			    const struct cmlcms_color_transform *xform)
+{
+	FILE *fp;
+	char *str = NULL;
+	size_t size = 0;
+
+	if (xform->base.steps_valid)
+		return NULL;
+
+	fp = open_memstream(&str, &size);
+	abort_oom_if_null(fp);
+
+	fprintf(fp, "%*sColor transform sampler for 3D LUT\n", indent, "");
+	cmlcms_color_transform_sampler_details_fprint(fp, indent + 2, &xform->sampler);
+
+	fclose(fp);
+	abort_oom_if_null(str);
+
+	return str;
+}
+
 static bool
-build_3d_lut(struct weston_compositor *compositor, cmsHTRANSFORM cmap_3dlut,
+build_3d_lut(struct weston_compositor *compositor,
+	     const struct cmlcms_color_transform_sampler *sampler,
 	     unsigned int len_shaper, float *shaper,
 	     unsigned int len_lut3d, float *lut3d)
 {
 	float divider = len_lut3d - 1;
-	float rgb_in[3], rgb_out[3];
+	struct weston_vec3f rgb_in, rgb_out;
 	uint32_t index, index_r, index_g, index_b;
 	float *curves[3];
 
@@ -1694,22 +2049,22 @@ build_3d_lut(struct weston_compositor *compositor, cmsHTRANSFORM cmap_3dlut,
 				 * neighbors of such point (x, y) and then use
 				 * linear interpolation to estimate x.
 				 */
-				rgb_in[0] = weston_inverse_evaluate_lut1d(compositor,len_shaper,
-									  curves[0],
-									  (float)index_r / divider);
-				rgb_in[1] = weston_inverse_evaluate_lut1d(compositor, len_shaper,
-									  curves[1],
-									  (float)index_g / divider);
-				rgb_in[2] = weston_inverse_evaluate_lut1d(compositor, len_shaper,
-									  curves[2],
-									  (float)index_b / divider);
+				rgb_in.r = weston_inverse_evaluate_lut1d(compositor,len_shaper,
+									 curves[0],
+									 (float)index_r / divider);
+				rgb_in.g = weston_inverse_evaluate_lut1d(compositor, len_shaper,
+									 curves[1],
+									 (float)index_g / divider);
+				rgb_in.b = weston_inverse_evaluate_lut1d(compositor, len_shaper,
+									 curves[2],
+									 (float)index_b / divider);
 
-				cmsDoTransform(cmap_3dlut, rgb_in, rgb_out, 1);
+				cmlcms_color_transform_sampler_eval(sampler, &rgb_out, &rgb_in, 1);
 
 				index = 3 * (index_r + len_lut3d * (index_g + len_lut3d * index_b));
-				lut3d[index    ] = rgb_out[0];
-				lut3d[index + 1] = rgb_out[1];
-				lut3d[index + 2] = rgb_out[2];
+				lut3d[index    ] = rgb_out.r;
+				lut3d[index + 1] = rgb_out.g;
+				lut3d[index + 2] = rgb_out.b;
 			}
 		}
 	}
@@ -1748,12 +2103,14 @@ is_monotonic(const float *lut, unsigned len)
 }
 
 static bool
-build_shaper(cmsContext lcms_ctx, cmsHTRANSFORM cmap_3dlut,
-	     unsigned int len_shaper, float *shaper)
+build_shaper(cmsContext lcms_ctx,
+	     const struct cmlcms_color_transform_sampler *sampler,
+	     unsigned int len_shaper,
+	     float *shaper)
 {
 	float *curves[3];
 	float divider = len_shaper - 1;
-	float rgb_in[3], rgb_out[3];
+	struct weston_vec3f rgb_in, rgb_out;
 	cmsToneCurve *tc[3] = { NULL };
 	unsigned int ch, i;
 	float smoothing_param;
@@ -1776,10 +2133,10 @@ build_shaper(cmsContext lcms_ctx, cmsHTRANSFORM cmap_3dlut,
 	curves[2] = &shaper[2 * len_shaper];
 
 	for (i = 0; i < len_shaper; i++) {
-		rgb_in[0] = rgb_in[1] = rgb_in[2] = (float)i / divider;
-		cmsDoTransform(cmap_3dlut, rgb_in, rgb_out, 1);
+		rgb_in.r = rgb_in.g = rgb_in.b = (float)i / divider;
+		cmlcms_color_transform_sampler_eval(sampler, &rgb_out, &rgb_in, 1);
 		for (ch = 0; ch < 3; ch++)
-			curves[ch][i] = ensure_unorm(rgb_out[ch]);
+			curves[ch][i] = ensure_unorm(rgb_out.el[ch]);
 	}
 
 	for (ch = 0; ch < 3; ch++) {
@@ -1816,10 +2173,10 @@ out:
 }
 
 /**
- * Based on [1]. We get cmsHTRANSFORM cmap_3dlut and decompose into a shaper
+ * Based on [1]. We get the sampler and decompose into a shaper
  * (3x1D LUT) + 3D LUT. With that, we can reduce the 3D LUT dimension size
- * without loosing precision. 3D LUT dimension size is problematic because it
- * demands n³ memory. In this function we construct such shaper.
+ * without losing precision. 3D LUT dimension size is problematic because it
+ * demands n³ memory.
  *
  * [1] https://www.littlecms.com/ASICprelinerization_CGIV08.pdf
  */
@@ -1832,12 +2189,12 @@ xform_to_shaper_plus_3dlut(struct weston_color_transform *xform_base,
 	struct weston_compositor *compositor = xform_base->cm->compositor;
 	bool ret;
 
-	ret = build_shaper(xform->lcms_ctx, xform->cmap_3dlut,
+	ret = build_shaper(xform->lcms_ctx, &xform->sampler,
 			   len_shaper, shaper);
 	if (!ret)
 		return false;
 
-	ret = build_3d_lut(compositor, xform->cmap_3dlut,
+	ret = build_3d_lut(compositor, &xform->sampler,
 			   len_shaper, shaper, len_lut3d, lut3d);
 	if (!ret)
 		return false;
@@ -1882,17 +2239,19 @@ cmlcms_color_transform_create(struct weston_color_manager_lcms *cm,
 
 	switch (get_transform_type(xform)) {
 	case CMLCMS_BLEND_TO_ICC:
-		ret = xform_realize_chain(xform);
+		ret = init_icc_to_icc_chain(xform);
 		break;
 	case CMLCMS_BLEND_TO_PARAM:
 		ret = init_blend_to_parametric(xform);
 		break;
 	case CMLCMS_ICC_TO_ICC:
-		ret = xform_realize_chain(xform);
+		ret = init_icc_to_icc_chain(xform);
 		break;
 	case CMLCMS_ICC_TO_PARAM:
+		ret = init_icc_to_parametric(xform);
 		break;
 	case CMLCMS_PARAM_TO_ICC:
+		ret = init_parametric_to_icc(xform);
 		break;
 	case CMLCMS_PARAM_TO_PARAM:
 		ret = init_parametric_to_parametric(xform);
@@ -1911,6 +2270,12 @@ cmlcms_color_transform_create(struct weston_color_manager_lcms *cm,
 	free(str);
 
 	str = weston_color_transform_details_string(4, &xform->base);
+	if (str) {
+		weston_log_scope_printf(cm->transforms_scope, "%s", str);
+		free(str);
+	}
+
+	str = cmlcms_color_sampler_string(4, xform);
 	if (str) {
 		weston_log_scope_printf(cm->transforms_scope, "%s", str);
 		free(str);
@@ -1946,9 +2311,9 @@ cmclms_adjust_recipe(struct cmlcms_color_transform_recipe *adjusted,
 	 * to be targeting a display with the sRGB two-piece TF is likely mistaken.
 	 */
 	if (in_prof->type == CMLCMS_PROFILE_TYPE_PARAMS &&
-	    in_prof->params->tf_info->tf == WESTON_TF_SRGB) {
+	    in_prof->params->tf.info->tf == WESTON_TF_SRGB) {
 		tmp = *in_prof->params;
-		tmp.tf_info = weston_color_tf_info_from(cm->base.compositor, WESTON_TF_GAMMA22);
+		tmp.tf.info = weston_color_tf_info_from(cm->base.compositor, WESTON_TF_GAMMA22);
 		ret = cmlcms_get_color_profile_from_params(&cm->base,
 							   &tmp, "override sRGB EOTF",
 							   &replacement, &errmsg);
@@ -1957,8 +2322,8 @@ cmclms_adjust_recipe(struct cmlcms_color_transform_recipe *adjusted,
 						"Replacing profile p%u (%s) with profile p%u (%s)"
 						"for color transformation.\n",
 						in_prof->base.id,
-						in_prof->params->tf_info->desc,
-						replacement->id, tmp.tf_info->desc);
+						in_prof->params->tf.info->desc,
+						replacement->id, tmp.tf.info->desc);
 			unref_cprof(adjusted->input_profile);
 			adjusted->input_profile = to_cmlcms_cprof(replacement);
 		} else {

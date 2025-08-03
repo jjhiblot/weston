@@ -30,6 +30,7 @@
 #include <lcms2.h>
 #include <libweston/libweston.h>
 #include <libweston/weston-log.h>
+#include <libweston/linalg-3.h>
 
 #include "color.h"
 #include "shared/helpers.h"
@@ -189,6 +190,38 @@ cmlcms_get_parametric_color_profile(struct weston_color_profile *cprof_base,
 void
 cmlcms_destroy_color_profile(struct weston_color_profile *cprof_base);
 
+enum color_transform_step {
+	STEP_PRE_CURVE  = 0x1,
+	STEP_MAPPING    = 0x2,
+	STEP_POST_CURVE = 0x4,
+};
+
+struct color_transform_steps_mask {
+	/** enum color_transform_step values bitwise or'd */
+	uint8_t steps;
+};
+
+enum cmlcms_color_transform_sampler_elem {
+	CMLCMS_SAMPLER_CURVE1    = 0x01,
+	CMLCMS_SAMPLER_LIN1      = 0x02,
+	CMLCMS_SAMPLER_ICC_CHAIN = 0x04,
+	CMLCMS_SAMPLER_LIN2      = 0x08,
+	CMLCMS_SAMPLER_CURVE2    = 0x10,
+};
+
+/** A complete color transformation that can be numerically sampled */
+struct cmlcms_color_transform_sampler {
+	/** Or'd together from enum cmlcms_color_transform_sampler_elem */
+	uint8_t element_mask;
+
+	struct weston_color_curve_enum curve1;
+	struct weston_mat3f lin1_matrix;
+	struct weston_vec3f lin1_offset;
+	cmsHTRANSFORM icc_chain;
+	struct weston_mat3f lin2_matrix;
+	struct weston_vec3f lin2_offset;
+	struct weston_color_curve_enum curve2;
+};
 
 struct cmlcms_color_transform_recipe {
 	enum cmlcms_category category;
@@ -218,19 +251,25 @@ struct cmlcms_color_transform {
 	cmsToneCurve *post_curve[3];
 
 	/**
-	 * 3D LUT color mapping part of the transformation, if needed by the
-	 * weston_color_transform. This is used as a fallback when an
-	 * arbitrary LittleCMS pipeline cannot be translated into a more
-	 * specific form or when the backend/renderer is not able to use
-	 * such optimized form.
+	 * For evaluating points through the complete color transformation,
+	 * even when base.steps_valid is false. This is used for the 3D LUT
+	 * path.
 	 */
-	cmsHTRANSFORM cmap_3dlut;
+	struct cmlcms_color_transform_sampler sampler;
 
 	/**
 	 * Certain categories of transformations need their own LittleCMS
 	 * contexts in order to use our LittleCMS plugin.
 	 */
 	cmsContext lcms_ctx;
+
+	/**
+	 * This determines which elements of struct weston_color_transform
+	 * can be used by the ICC chain. With parametric<->ICC color
+	 * transformations, some steps need to be reserved for additional
+	 * operations.
+	 */
+	struct color_transform_steps_mask allowed;
 };
 
 static inline struct cmlcms_color_transform *
@@ -249,13 +288,17 @@ cmlcms_color_transform_destroy(struct cmlcms_color_transform *xform);
 char *
 cmlcms_color_transform_recipe_string(const struct cmlcms_color_transform_recipe *recipe);
 
+char *
+cmlcms_color_sampler_string(int indent,
+			    const struct cmlcms_color_transform *xform);
+
 struct cmlcms_color_profile *
 ref_cprof(struct cmlcms_color_profile *cprof);
 
 void
 unref_cprof(struct cmlcms_color_profile *cprof);
 
-bool
+struct cmlcms_color_profile *
 cmlcms_create_stock_profile(struct weston_color_manager_lcms *cm);
 
 void
@@ -279,5 +322,19 @@ lcms_optimize_pipeline(cmsPipeline **lut, cmsContext context_id);
 cmsToneCurve *
 lcmsJoinToneCurve(cmsContext context_id, const cmsToneCurve *X,
 		  const cmsToneCurve *Y, unsigned int resulting_points);
+
+void
+cmlcms_color_transform_sampler_fini(struct cmlcms_color_transform_sampler *s);
+
+void
+cmlcms_color_transform_sampler_eval(const struct cmlcms_color_transform_sampler *s,
+				    struct weston_vec3f *dst,
+				    const struct weston_vec3f *src,
+				    size_t len);
+
+void
+cmlcms_color_transform_sampler_details_fprint(FILE *fp,
+					      int indent,
+					      const struct cmlcms_color_transform_sampler *s);
 
 #endif /* WESTON_COLOR_LCMS_H */

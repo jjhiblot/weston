@@ -19,6 +19,7 @@ srcs_color_lcms = [
 	color_management_v1_server_protocol_h,
 	'color-lcms.c',
 	'color-profile.c',
+	'color-sampler.c',
 	'color-transform.c',
 ]
 if (has_function_cmsGetToneCurveSegment)
