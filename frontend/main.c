@@ -1145,10 +1145,7 @@ out:
 	return ret;
 }
 
-static const struct {
-	const char *name;
-	enum require_outputs mode;
-} require_outputs_modes [] = {
+static const struct weston_enum_map require_outputs_modes [] = {
 	{ "all-found",	REQUIRE_OUTPUTS_ALL_FOUND },
 	{ "any",	REQUIRE_OUTPUTS_ANY },
 	{ "none",	REQUIRE_OUTPUTS_NONE },
@@ -1157,13 +1154,13 @@ static const struct {
 static int
 weston_parse_require_outputs(const char *name, enum require_outputs *mode)
 {
-	unsigned int i;
+	const struct weston_enum_map *entry;
 
-	for (i = 0; i < ARRAY_LENGTH(require_outputs_modes); i++)
-		if (strcmp(require_outputs_modes[i].name, name) == 0) {
-			*mode = require_outputs_modes[i].mode;
-			return 0;
-		}
+	entry = weston_enum_map_find_name(require_outputs_modes, name);
+	if (entry) {
+		*mode = entry->value;
+		return 0;
+	}
 
 	return -1;
 }
@@ -1253,7 +1250,7 @@ weston_choose_default_backend(void)
 	return backend;
 }
 
-static const struct { const char *name; uint32_t token; } transforms[] = {
+static const struct weston_enum_map transforms[] = {
 	{ "normal",             WL_OUTPUT_TRANSFORM_NORMAL },
 	{ "rotate-90",          WL_OUTPUT_TRANSFORM_90 },
 	{ "rotate-180",         WL_OUTPUT_TRANSFORM_180 },
@@ -1267,13 +1264,13 @@ static const struct { const char *name; uint32_t token; } transforms[] = {
 WL_EXPORT int
 weston_parse_transform(const char *transform, uint32_t *out)
 {
-	unsigned int i;
+	const struct weston_enum_map *entry;
 
-	for (i = 0; i < ARRAY_LENGTH(transforms); i++)
-		if (strcmp(transforms[i].name, transform) == 0) {
-			*out = transforms[i].token;
-			return 0;
-		}
+	entry = weston_enum_map_find_name(transforms, transform);
+	if (entry) {
+		*out = entry->value;
+		return 0;
+	}
 
 	*out = WL_OUTPUT_TRANSFORM_NORMAL;
 	return -1;
@@ -1282,11 +1279,11 @@ weston_parse_transform(const char *transform, uint32_t *out)
 WL_EXPORT const char *
 weston_transform_to_string(uint32_t output_transform)
 {
-	unsigned int i;
+	const struct weston_enum_map *entry;
 
-	for (i = 0; i < ARRAY_LENGTH(transforms); i++)
-		if (transforms[i].token == output_transform)
-			return transforms[i].name;
+	entry = weston_enum_map_find_value(transforms, output_transform);
+	if (entry)
+		return entry->name;
 
 	return "<illegal value>";
 }
@@ -1384,13 +1381,11 @@ static int
 wet_output_set_vrr_mode(struct weston_output *output,
 			struct weston_config_section *section)
 {
-	static const struct {
-		const char *name;
-		enum weston_vrr_mode vrr_mode;
-	} vrr_modes[] = {
+	static const struct weston_enum_map vrr_modes[] = {
 		{ "none",	WESTON_VRR_MODE_NONE },
 		{ "game", 	WESTON_VRR_MODE_GAME },
 	};
+	const struct weston_enum_map *entry;
 	enum weston_vrr_mode vrr_mode = WESTON_VRR_MODE_NONE;
 	char *vrr_str = NULL;
 	unsigned int i;
@@ -1399,11 +1394,8 @@ wet_output_set_vrr_mode(struct weston_output *output,
 	if (!vrr_str)
 		return vrr_mode;
 
-	for (i = 0; i < ARRAY_LENGTH(vrr_modes); i++)
-		if (strcmp(vrr_str, vrr_modes[i].name) == 0)
-			break;
-
-	if (i == ARRAY_LENGTH(vrr_modes)) {
+	entry = weston_enum_map_find_name(vrr_modes, vrr_str);
+	if (!entry) {
 		weston_log("Error in config for output '%s': '%s' is not a valid vrr mode. Try one of:",
 			   output->name, vrr_str);
 		for (i = 0; i < ARRAY_LENGTH(vrr_modes); i++)
@@ -1413,7 +1405,7 @@ wet_output_set_vrr_mode(struct weston_output *output,
 		return -1;
 	}
 
-	vrr_mode = vrr_modes[i].vrr_mode;
+	vrr_mode = entry->value;
 
 	if (vrr_mode && (weston_output_get_supported_vrr_modes(output) & vrr_mode) == 0) {
 		weston_log("Error: output '%s' does not support output format %s.\n",
@@ -1473,16 +1465,14 @@ wet_output_set_eotf_mode(struct weston_output *output,
 			 struct weston_config_section *section,
 			 bool have_color_manager)
 {
-	static const struct {
-		const char *name;
-		enum weston_eotf_mode eotf_mode;
-	} modes[] = {
+	static const struct weston_enum_map modes[] = {
 		{ "sdr",	WESTON_EOTF_MODE_SDR },
 		{ "hdr-gamma",	WESTON_EOTF_MODE_TRADITIONAL_HDR },
 		{ "st2084",	WESTON_EOTF_MODE_ST2084 },
 		{ "hlg",	WESTON_EOTF_MODE_HLG },
 	};
 	enum weston_eotf_mode eotf_mode = WESTON_EOTF_MODE_SDR;
+	const struct weston_enum_map *entry;
 	char *str = NULL;
 	unsigned i;
 
@@ -1494,11 +1484,8 @@ wet_output_set_eotf_mode(struct weston_output *output,
 		return 0;
 	}
 
-	for (i = 0; i < ARRAY_LENGTH(modes); i++)
-		if (strcmp(str, modes[i].name) == 0)
-			break;
-
-	if (i == ARRAY_LENGTH(modes)) {
+	entry = weston_enum_map_find_name(modes, str);
+	if (!entry) {
 		weston_log("Error in config for output '%s': '%s' is not a valid EOTF mode. Try one of:",
 			   output->name, str);
 		for (i = 0; i < ARRAY_LENGTH(modes); i++)
@@ -1507,7 +1494,7 @@ wet_output_set_eotf_mode(struct weston_output *output,
 		free(str);
 		return -1;
 	}
-	eotf_mode = modes[i].eotf_mode;
+	eotf_mode = entry->value;
 
 	if ((weston_output_get_supported_eotf_modes(output) & eotf_mode) == 0) {
 		weston_log("Error: output '%s' does not support EOTF mode %s.\n",
@@ -1534,10 +1521,7 @@ wet_output_set_colorimetry_mode(struct weston_output *output,
 				struct weston_config_section *section,
 				bool have_color_manager)
 {
-	static const struct {
-		const char *name;
-		enum weston_colorimetry_mode cmode;
-	} modes[] = {
+	static const struct weston_enum_map modes[] = {
 		{ "default",	WESTON_COLORIMETRY_MODE_DEFAULT },
 		{ "bt2020cycc",	WESTON_COLORIMETRY_MODE_BT2020_CYCC },
 		{ "bt2020ycc",	WESTON_COLORIMETRY_MODE_BT2020_YCC },
@@ -1547,6 +1531,7 @@ wet_output_set_colorimetry_mode(struct weston_output *output,
 		{ "ictcp",	WESTON_COLORIMETRY_MODE_ICTCP },
 	};
 	enum weston_colorimetry_mode cmode = WESTON_COLORIMETRY_MODE_DEFAULT;
+	const struct weston_enum_map *entry;
 	char *str = NULL;
 	unsigned i;
 
@@ -1558,11 +1543,8 @@ wet_output_set_colorimetry_mode(struct weston_output *output,
 		return 0;
 	}
 
-	for (i = 0; i < ARRAY_LENGTH(modes); i++)
-		if (strcmp(str, modes[i].name) == 0)
-			break;
-
-	if (i == ARRAY_LENGTH(modes)) {
+	entry = weston_enum_map_find_name(modes, str);
+	if (!entry) {
 		weston_log("Error in config for output '%s': '%s' is not a valid colorimetry mode. Try one of:",
 			   output->name, str);
 		for (i = 0; i < ARRAY_LENGTH(modes); i++)
@@ -1571,7 +1553,7 @@ wet_output_set_colorimetry_mode(struct weston_output *output,
 		free(str);
 		return -1;
 	}
-	cmode = modes[i].cmode;
+	cmode = entry->value;
 
 	if ((weston_output_get_supported_colorimetry_modes(output) & cmode) == 0) {
 		weston_log("Error: output '%s' does not support colorimetry mode %s.\n",
@@ -2241,9 +2223,16 @@ static void
 configure_input_device_scroll(struct weston_config_section *s,
 		struct libinput_device *device)
 {
+	static const struct weston_enum_map scroll_modes[] = {
+		{ "two-finger", LIBINPUT_CONFIG_SCROLL_2FG },
+		{ "edge", LIBINPUT_CONFIG_SCROLL_EDGE },
+		{ "button", LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN },
+		{ "none", LIBINPUT_CONFIG_SCROLL_NO_SCROLL },
+	};
 	bool natural;
 	char *method_string = NULL;
 	uint32_t methods;
+	const struct weston_enum_map *entry;
 	enum libinput_config_scroll_method method;
 	char *button_string = NULL;
 	int button;
@@ -2260,15 +2249,10 @@ configure_input_device_scroll(struct weston_config_section *s,
 	if (weston_config_section_get_string(s, "scroll-method",
 					     &method_string, NULL) != 0)
 		goto done;
-	if (strcmp(method_string, "two-finger") == 0)
-		method = LIBINPUT_CONFIG_SCROLL_2FG;
-	else if (strcmp(method_string, "edge") == 0)
-		method = LIBINPUT_CONFIG_SCROLL_EDGE;
-	else if (strcmp(method_string, "button") == 0)
-		method = LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN;
-	else if (strcmp(method_string, "none") == 0)
-		method = LIBINPUT_CONFIG_SCROLL_NO_SCROLL;
-	else {
+	entry = weston_enum_map_find_name(scroll_modes, method_string);
+	if (entry) {
+		method = entry->value;
+	} else {
 		weston_log("warning: no such scroll-method: %s\n",
 			   method_string);
 		goto done;
@@ -4466,7 +4450,7 @@ weston_log_print_all_advertised_scopes(struct weston_compositor *ec)
 		const char *name = weston_log_scope_get_name(nscope);
 		const char *desc = weston_log_scope_get_description(nscope);
 
-		if (weston_log_scope_to_be_advertised(ec->weston_log_ctx, name)) 
+		if (weston_log_scope_to_be_advertised(ec->weston_log_ctx, name))
 			weston_log_continue(STAMP_SPACE "'%s' - %s", name, desc);
 	}
 }
