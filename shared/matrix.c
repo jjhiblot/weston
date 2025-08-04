@@ -534,10 +534,10 @@ weston_matrix_to_transform(const struct weston_matrix *mat,
 }
 
 WL_EXPORT void
-weston_matrix_init_transform(struct weston_matrix *matrix,
+weston_matrix_init_transform2(struct weston_matrix *matrix,
 			     enum wl_output_transform transform,
 			     int x, int y, int width, int height,
-			     int scale)
+			     float scale_x, float scale_y)
 {
 	weston_matrix_init(matrix);
 
@@ -578,5 +578,5 @@ weston_matrix_init_transform(struct weston_matrix *matrix,
 		break;
 	}
 
-	weston_matrix_scale(matrix, scale, scale, 1);
+	weston_matrix_scale(matrix, scale_x, scale_y, 1);
 }

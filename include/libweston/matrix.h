@@ -105,10 +105,19 @@ weston_matrix_to_transform(const struct weston_matrix *mat,
 			   enum wl_output_transform *transform);
 
 void
+weston_matrix_init_transform2(struct weston_matrix *matrix,
+			     enum wl_output_transform transform,
+			     int x, int y, int width, int height,
+			     float scale_x, float scale_y);
+
+static inline void
 weston_matrix_init_transform(struct weston_matrix *matrix,
 			     enum wl_output_transform transform,
 			     int x, int y, int width, int height,
-			     int scale);
+			     int scale)
+{
+	weston_matrix_init_transform2(matrix, transform, x, y, width, height, scale, scale);
+}
 
 static inline struct weston_coord __attribute__ ((warn_unused_result))
 weston_coord_from_fixed(wl_fixed_t x, wl_fixed_t y)
