@@ -620,6 +620,8 @@ struct weston_output {
 	int32_t native_scale;
 	int32_t current_scale;
 	int32_t original_scale;
+	float stretch_y;
+	float stretch_x;
 
 	struct weston_mode *native_mode;
 	struct weston_mode *current_mode;

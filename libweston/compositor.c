@@ -7324,12 +7324,15 @@ weston_region_global_to_output(pixman_region32_t *dst,
 WESTON_EXPORT_FOR_TESTS void
 weston_output_update_matrix(struct weston_output *output)
 {
+	float scale_x = output->stretch_x ? output->current_scale * output->stretch_x : output->current_scale;
+	float scale_y = output->stretch_y ? output->current_scale * output->stretch_y : output->current_scale;
+
 	weston_output_dirty_paint_nodes(output);
 
-	weston_matrix_init_transform(&output->matrix, output->transform,
+	weston_matrix_init_transform2(&output->matrix, output->transform,
 				     output->pos.c.x, output->pos.c.y,
 				     output->width, output->height,
-				     output->current_scale);
+				     scale_x, scale_y);
 
 	weston_matrix_invert(&output->inverse_matrix, &output->matrix);
 }
