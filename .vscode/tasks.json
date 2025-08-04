@@ -1,0 +1,28 @@
+{
+    "version": "2.0.0",
+    /* Configure Yocto SDK Constants from settings.json */
+    "options": {
+        "env": {
+            "CXX": "${config:VARISCITE.CXX}",         /* Used by Makefile */
+            "CC": "${config:VARISCITE.CC}",           /* Used by Makefile */
+        }
+     },
+     /* Configure integrated VS Code Terminal */
+     "presentation": {
+        "echo": false,
+        "reveal": "always",
+        "focus": true,
+        "panel": "dedicated",
+        "showReuseMessage": true,
+    },
+    "tasks": [
+
+        /* Configure Build Task */
+        {
+            "label": "build",
+            "type": "shell",
+            "command": "/work/viavi/yocto/ale2/tmp-glibc/work/cortexa53-crypto-imx-viavi-linux/weston/14.0.1/temp/run.do_compile && /work/viavi/yocto/ale2/tmp-glibc/work/cortexa53-crypto-imx-viavi-linux/weston/14.0.1/temp/run.do_install",
+            "problemMatcher": ["$gcc"]
+        },
+    ]
+}

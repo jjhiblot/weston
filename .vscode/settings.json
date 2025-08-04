@@ -1,0 +1,19 @@
+{
+	"VARISCITE": {
+		/* Target Device Settings */
+		"TARGET_IP":"192.168.1.38",
+
+		/* Project Settings */
+		"PROGRAM":"weston",
+
+		/* Yocto SDK Configuration */
+		"ARCH":"aarch64-viavi-linux",
+                "OECORE_NATIVE_SYSROOT":"/work/viavi/yocto/ale2/tmp-glibc/work/cortexa53-crypto-imx-viavi-linux/weston/14.0.1/recipe-sysroot-native",
+                "SDKTARGETSYSROOT": "/work/viavi/yocto/ale2/tmp-glibc/work/cortexa53-crypto-imx-viavi-linux/weston/14.0.1/recipe-sysroot",
+
+		/* Yocto SDK Constants */
+                "CC_PREFIX": "${config:VARISCITE.OECORE_NATIVE_SYSROOT}/usr/bin/${config:VARISCITE.ARCH}/${config:VARISCITE.ARCH}-",
+		"CXX": "${config:VARISCITE.CC_PREFIX}g++ --sysroot=${config:VARISCITE.SDKTARGETSYSROOT}",
+		"CC": "${config:VARISCITE.CC_PREFIX}gcc --sysroot=${config:VARISCITE.SDKTARGETSYSROOT}",
+	}
+}

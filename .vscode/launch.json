@@ -1,0 +1,22 @@
+{
+    "version": "0.2.0",
+    "configurations": [{
+        "name": "GDB debug",
+        "type": "cppdbg",
+        "request": "launch",
+        "program": "${config:VARISCITE.PROGRAM}",
+        "args": [],
+        "stopAtEntry": true,
+        "cwd": "/work/viavi/yocto/ale2/tmp-glibc/work/cortexa53-crypto-imx-viavi-linux/weston/14.0.1/image/usr/bin",
+        "environment": [],
+        "MIMode": "gdb",
+        "targetArchitecture": "arm64",
+        "setupCommands": [{
+            "description": "Enable pretty-printing for gdb",
+            "text": "-enable-pretty-printing",
+            "ignoreFailures": true
+        }],
+        "miDebuggerPath": "/usr/bin/gdb-multiarch",
+        "miDebuggerServerAddress": "${config:VARISCITE.TARGET_IP}:3000",
+    }]
+}
